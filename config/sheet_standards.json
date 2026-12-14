@@ -1,0 +1,20 @@
+{
+  "_comment": "Company standards for filling estimate sheets. Edit values here; no code change is needed. Column roles are detected from technology column headers using the keywords below (checked in order: mobile, backend, web).",
+  "column_role_keywords": {
+    "mobile": ["react native", "reactnative", "flutter", "ios", "android", "swift", "kotlin", "xamarin", "ionic", "mobile"],
+    "backend": ["node", "nodejs", "nest", "express", "python", "django", "flask", "fastapi", "laravel", "php", "java", "spring", ".net", "dotnet", "c#", "golang", "go", "ruby", "rails", "backend", "back end", "api", "server"],
+    "web": ["react", "next", "angular", "vue", "nuxt", "svelte", "html", "css", "frontend", "front end", "web", "admin", "wordpress", "shopify"]
+  },
+  "fixed_hours": {
+    "_comment": "Hours written on the sheet's Project Setup / Database Design / Deployment rows, per column role. 'single' is used when the sheet has one Hours column. 'fallback' goes to the first column when no column has a matching role.",
+    "project_setup": {"mobile": 16, "web": 16, "backend": 12, "other": 8, "single": 40},
+    "database_design": {"backend": 10, "fallback": 10, "single": 10},
+    "deployment": {"mobile": 26, "web": 8, "backend": 10, "other": 8, "single": 40}
+  },
+  "percentages": {
+    "_comment": "Used only when the sheet has a Design / Project Management / QA row WITHOUT its own formula. Sheet formulas always win. Base = development + project setup + database design (deployment excluded), rounded down like the standard template.",
+    "design": 10,
+    "project_management": 10,
+    "qa": 15
+  }
+}

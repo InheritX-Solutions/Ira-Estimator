@@ -1,0 +1,45 @@
+# Python environment and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Secrets: never commit. Only the template .env.example is shared.
+.env
+.env.*
+!.env.example
+credentials/
+*service-account*.json
+*.pem
+*.key
+*.p12
+
+# Client data: sample sheets and human-estimate calibration stay local.
+# Test fixtures are kept because the automated tests need them.
+*.xlsx
+!tests/fixtures/*.xlsx
+Test_sheets/
+calibration/
+~$*.xlsx
+
+# Logs and local runtime files
+logs/
+*.log
+nohup.out
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
