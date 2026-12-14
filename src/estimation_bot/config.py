@@ -30,7 +30,8 @@ class Settings(BaseSettings):
     ai_api_style: str = "auto"
     ai_structured_output: str = "auto"
     ai_model_capabilities_json: str = "{}"
-    ai_temperature: float | None = None
+    # 0 keeps repeated estimates of the same input consistent.
+    ai_temperature: float | None = 0
     ai_max_tokens: int | None = None
     ai_openai_max_tokens_field: str = "max_completion_tokens"
     ai_timeout_seconds: float = 45
@@ -43,14 +44,23 @@ class Settings(BaseSettings):
     ai_workbook_max_tokens: int | None = None
     ai_input_usd_per_million_tokens: float | None = None
     ai_output_usd_per_million_tokens: float | None = None
-    ai_validation_repair_max_attempts: int = 0
-    # Optional AI-assisted productivity reduction for AI-eligible development tasks.
-    # Off by default so estimates match plain human effort.
+    # Approved AI-assisted productivity model (config/sheet_standards.json).
+    # Off by default so estimates are plain human effort.
     ai_productivity_enabled: bool = False
-    ai_productivity_reduction_pct: float = 50
-    # Estimate-sheet filling: editable company standards and human-estimate examples.
+    # Company standards and human-estimate examples, shared by every input format.
     sheet_standards_path: str = "config/sheet_standards.json"
     sheet_calibration_path: str = "calibration/examples.json"
+    # Protects /estimate and /estimate/upload. Empty disables those endpoints.
+    api_key: str = ""
+    # Interactive API docs (/docs). Keep off whenever the app is reachable publicly.
+    enable_api_docs: bool = False
+    # Durable Chat job queue.
+    job_workers: int = 2
+    job_lease_seconds: int = 120
+    job_max_attempts: int = 3
+    # Daily estimate limits (0 = no limit) to bound AI cost.
+    daily_user_estimate_limit: int = 30
+    daily_global_estimate_limit: int = 300
     # Completed sheets are offered through expiring links on this public address
     # (an ngrok URL locally, the server's permanent URL when deployed).
     public_base_url: str = ""
@@ -60,7 +70,6 @@ class Settings(BaseSettings):
     google_application_credentials: str = ""
     google_chat_project_number: str = ""
     google_chat_verify_jwt: bool = True
-    google_chat_impersonated_user: str = ""
     allowed_workspace_domains: str = ""
     allowed_chat_spaces: str = ""
     max_upload_mb: int = 20
@@ -70,15 +79,18 @@ class Settings(BaseSettings):
         self.app_env = self.app_env.strip().casefold()
         if self.app_env not in {"local", "development", "test", "staging", "production"}:
             raise ValueError("APP_ENV must be local, development, test, staging, or production")
-        if self.ai_validation_repair_max_attempts not in (0, 1):
-            raise ValueError("AI_VALIDATION_REPAIR_MAX_ATTEMPTS must be 0 or 1")
-        if (
-            not isfinite(self.ai_productivity_reduction_pct)
-            or not 0 < self.ai_productivity_reduction_pct < 100
-        ):
-            raise ValueError(
-                "AI_PRODUCTIVITY_REDUCTION_PCT must be greater than 0 and less than 100"
-            )
+        if not 1 <= self.job_workers <= 16:
+            raise ValueError("JOB_WORKERS must be between 1 and 16")
+        if not 60 <= self.job_lease_seconds <= 86_400:
+            raise ValueError("JOB_LEASE_SECONDS must be between 60 and 86400")
+        if not 1 <= self.job_max_attempts <= 10:
+            raise ValueError("JOB_MAX_ATTEMPTS must be between 1 and 10")
+        if self.daily_user_estimate_limit < 0 or self.daily_global_estimate_limit < 0:
+            raise ValueError("Daily estimate limits must be zero (no limit) or positive")
+        if self.api_key and len(self.api_key) < 32:
+            raise ValueError("API_KEY must be at least 32 characters")
+        if self.app_env == "production" and self.enable_api_docs:
+            raise ValueError("ENABLE_API_DOCS cannot be enabled in production")
         fields = (self.db_host, self.db_name, self.db_user, self.db_password)
         if self.database_url and any(fields):
             raise ValueError("Configure DATABASE_URL or DB_* values, not both")

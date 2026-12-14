@@ -1,114 +1,106 @@
+"""The protected HTTP API and public surface of the app. Offline AI; in-memory database."""
+
 import asyncio
+from io import BytesIO
+from pathlib import Path
 
-from estimation_bot import engine, main
-from estimation_bot.models import ProjectScope, Task
+import httpx
+import pytest
+from conftest import REAL_ASYNC_CLIENT
+from docx import Document
+from openpyxl import load_workbook
 
+from estimation_bot import main
 
-def test_estimate_endpoint_runs_calculator_and_persists_without_ai_call(monkeypatch):
-    persisted = []
-
-    async def analyze_stub(_requirements, **_kwargs):
-        return ProjectScope(
-            project_name="Deployment test",
-            tasks=[Task(name="Deploy frontend", kind="frontend_deployment")],
-            project_management_applicable=False,
-        )
-
-    monkeypatch.setattr(main, "analyze", analyze_stub)
-    monkeypatch.setattr(main, "persist", lambda *args: persisted.append(args))
-    response = asyncio.run(
-        main.estimate_text(main.EstimateRequest(requirements="Deploy the frontend application."))
-    )
-
-    assert response["estimate"].supporting["frontend_deployment"] == 8
-    assert response["estimate"].grand_total_hours == 16
-    assert len(persisted) == 1
+KEY = "k" * 40
+SHEET = (Path(__file__).parent / "fixtures" / "two_columns_empty.xlsx").read_bytes()
 
 
-def test_linked_document_changes_are_resolved_before_cache_lookup(monkeypatch):
-    current_document = "Document version one"
-    calls = []
-
-    def resolve(_text):
-        return current_document
-
-    async def analyze_stub(text, **_kwargs):
-        calls.append(text)
-        return ProjectScope(tasks=[Task(name=text, human_hours=1)])
-
-    monkeypatch.setattr(main, "resolve_linked_documents", resolve)
-    monkeypatch.setattr(main, "analyze", analyze_stub)
-    main.validated_scope_cache.clear()
-
-    async def exercise():
-        first, _ = await main._cached_analysis(
-            "Estimate https://docs.google.com/document/d/example/edit", namespace="chat:user-1"
-        )
-        nonlocal current_document
-        current_document = "Document version two"
-        second, _ = await main._cached_analysis(
-            "Estimate https://docs.google.com/document/d/example/edit", namespace="chat:user-1"
-        )
-        return first, second
-
-    first, second = asyncio.run(exercise())
-    assert len(calls) == 2
-    assert first.tasks[0].name != second.tasks[0].name
+@pytest.fixture
+def api(db, fake_ai, monkeypatch):
+    monkeypatch.setattr(main.settings, "api_key", KEY)
+    return fake_ai
 
 
-def test_normal_estimation_reconciles_coverage_and_ai_assisted_effort(monkeypatch):
-    scope = ProjectScope(
-        project_name="Coverage check",
-        tasks=[
-            Task(
-                name="Account security",
-                activity_id="account_security",
-                kind="custom",
-                human_hours=10,
-                effort_breakdown=[
-                    {"activity": "Credential flow", "hours": 6},
-                    {"activity": "Session checks and tests", "hours": 4},
-                ],
-                ai_eligible=True,
-                ai_productivity_rationale="AI-assisted implementation and test scaffolding support this routine flow while a human reviews security behavior.",
-            ),
-            Task(
-                name="Credential login screen",
-                activity_id="login_screen",
-                covered_by=["account_security"],
-                human_hours=4,
-            ),
-            Task(
-                name="MFA challenge",
-                activity_id="mfa_challenge",
-                covered_by=["account_security"],
-                incremental=True,
-                description="Add a separate MFA challenge beyond credential login",
-                human_hours=4,
-                effort_breakdown=[
-                    {"activity": "MFA challenge implementation", "hours": 3},
-                    {"activity": "verification", "hours": 1},
-                ],
-            ),
-        ],
-        project_management_applicable=False,
-    )
+def _call(method, path, *, key=KEY, headers=None, **kwargs):
+    async def call():
+        transport = httpx.ASGITransport(app=main.app)
+        all_headers = {**({"X-API-Key": key} if key else {}), **(headers or {})}
+        async with REAL_ASYNC_CLIENT(transport=transport, base_url="http://test") as client:
+            return await client.request(method, path, headers=all_headers, **kwargs)
 
-    async def analyze_stub(_requirements, **_kwargs):
-        return scope
+    return asyncio.run(call())
 
-    monkeypatch.setattr(main, "analyze", analyze_stub)
-    monkeypatch.setattr(main, "persist", lambda *args: None)
-    monkeypatch.setattr(engine.settings, "ai_productivity_enabled", True)
-    monkeypatch.setattr(engine.settings, "ai_productivity_reduction_pct", 50)
-    response = asyncio.run(
-        main.estimate_text(
-            main.EstimateRequest(requirements="Build secure account access and MFA.")
-        )
-    )
-    development = [line for line in response["estimate"].lines if line.category == "development"]
-    assert [line.name for line in development] == ["Account security", "MFA challenge"]
-    assert development[0].baseline_hours == 10
-    assert development[0].final_hours == 5
-    assert development[0].ai_assisted_hours == 5
-    assert response["estimate"].development_hours == 9
+
+def test_api_needs_the_configured_key(api):
+    body = {"requirements": "Technicians log in with OTP and see their jobs."}
+    assert _call("POST", "/estimate", key=None, json=body).status_code == 401
+    assert _call("POST", "/estimate", key="wrong" * 10, json=body).status_code == 401
+    assert api.requests == []
+
+
+def test_api_is_disabled_without_a_key(api, monkeypatch):
+    monkeypatch.setattr(main.settings, "api_key", "")
+    response = _call("POST", "/estimate", json={"requirements": "x"})
+    assert response.status_code == 404
+
+
+def test_docs_and_schema_are_not_public():
+    for path in ("/docs", "/openapi.json", "/redoc"):
+        assert _call("GET", path, key=None).status_code == 404
+
+
+def test_health_reveals_nothing_about_configuration():
+    response = _call("GET", "/health", key=None)
+    assert response.json() == {"status": "ok"}
+    assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_text_estimate_is_saved_with_an_idempotency_key(api, db):
+    body = {"requirements": "Technicians log in with OTP and see their jobs."}
+    first = _call("POST", "/estimate", json=body, headers={"Idempotency-Key": "abc"})
+    second = _call("POST", "/estimate", json=body, headers={"Idempotency-Key": "abc"})
+    assert first.status_code == 200, first.text
+    assert first.json()["estimate_id"] == second.json()["estimate_id"]
+    assert first.json()["estimate"]["grand_total_hours"] == 114
+    assert db.load_estimate(first.json()["estimate_id"])
+
+
+def test_word_document_uses_the_same_workflow_as_chat_text(api):
+    document = Document()
+    document.add_paragraph("Technicians log in with OTP and see their jobs.")
+    buffer = BytesIO()
+    document.save(buffer)
+    response = _call("POST", "/estimate/upload", files={"file": ("spec.docx", buffer.getvalue())})
+    assert response.status_code == 200, response.text
+    assert response.json()["estimate"]["source"] == "requirements"
+    assert response.json()["estimate"]["grand_total_hours"] == 114
+
+
+def test_sheet_upload_returns_the_completed_sheet(api):
+    response = _call("POST", "/estimate/upload", files={"file": ("plan.xlsx", SHEET)})
+    assert response.status_code == 200, response.text
+    sheet = load_workbook(BytesIO(response.content)).worksheets[0]
+    assert sheet["F369"].value == float(response.headers["X-Grand-Total-Hours"])
+    assert "plan-completed.xlsx" in response.headers["content-disposition"]
+    assert response.headers["X-Sheet-Formulas"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "status"),
+    [
+        ("photo.png", b"x", 415),
+        ("broken.xlsx", b"not a zip", 422),
+        ("empty.txt", b"hi", 422),
+    ],
+)
+def test_bad_uploads_are_refused_before_any_ai_call(api, name, content, status):
+    response = _call("POST", "/estimate/upload", files={"file": (name, content)})
+    assert response.status_code == status
+    assert api.requests == []
+
+
+def test_oversized_upload_is_refused(api, monkeypatch):
+    monkeypatch.setattr(main.settings, "max_upload_mb", 1)
+    response = _call("POST", "/estimate/upload", files={"file": ("big.txt", b"a " * 600_000)})
+    assert response.status_code == 413

@@ -129,16 +129,27 @@ async def extract(filename: str, data: bytes) -> str:
     return await asyncio.to_thread(_extract_sync, filename, data)
 
 
-def extract_google_link(url: str) -> str:
-    match = re.search(r"/d/([\w-]+)", url)
-    if not match or "docs.google.com" not in url:
-        raise ValueError("Expected a Google Docs or Sheets URL")
-    _, content, mime_type = download_google_file(match.group(1))
+GOOGLE_LINK = re.compile(r"https?://docs\.google\.com/(?:document|spreadsheets)/d/([\w-]+)[^\s<>]*")
+MAX_GOOGLE_LINKS = 3
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def google_links(text: str) -> list[tuple[str, str]]:
+    """(url, file id) for each Google Docs / Sheets link in the text."""
+    links = [(match.group(0), match.group(1)) for match in GOOGLE_LINK.finditer(text)]
+    if len(links) > MAX_GOOGLE_LINKS:
+        raise ValueError(f"Share at most {MAX_GOOGLE_LINKS} Google document links per request.")
+    return links
+
+
+def fetch_google_link(file_id: str) -> tuple[str, bytes, bool]:
+    """Download a linked Google Doc (as text) or Sheet (as .xlsx): (name, data, is_sheet)."""
+    name, content, mime_type = download_google_file(file_id)
     if mime_type == "text/plain":
-        return content.decode("utf-8", errors="replace")
-    if mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-        return _extract_xlsx(content)
-    raise ValueError("Link must point to a Google Doc or Google Sheet")
+        return name, content, False
+    if mime_type == XLSX_MIME:
+        return (name if name.lower().endswith(".xlsx") else name + ".xlsx"), content, True
+    raise ValueError("Links must point to a Google Doc or Google Sheet.")
 
 
 def download_google_file(file_id: str) -> tuple[str, bytes, str]:
@@ -158,9 +169,9 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
         elif mime_type == "application/vnd.google-apps.spreadsheet":
             request = drive.files().export_media(
                 fileId=file_id,
-                mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mimeType=XLSX_MIME,
             )
-            mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime_type = XLSX_MIME
         else:
             request = drive.files().get_media(fileId=file_id)
         output = io.BytesIO()

@@ -1,15 +1,13 @@
-"""Google Chat authentication, attachment transfer, and message delivery."""
+"""Google Chat authentication, attachment download, and message delivery (app identity only)."""
 
 import json
 import re
-from io import BytesIO
 from urllib.parse import quote
 
 from .config import settings
 
 CHAT_ISSUER = "chat@system.gserviceaccount.com"
 CHAT_BOT_SCOPE = "https://www.googleapis.com/auth/chat.bot"
-CHAT_UPLOAD_SCOPE = "https://www.googleapis.com/auth/chat.messages.create"
 
 
 class GoogleChatError(RuntimeError):
@@ -20,7 +18,7 @@ class GoogleChatError(RuntimeError):
         self.status_code = status_code
 
 
-def service_credentials(scopes: list[str], *, for_upload: bool = False):
+def service_credentials(scopes: list[str]):
     from google.oauth2 import service_account
 
     try:
@@ -39,36 +37,7 @@ def service_credentials(scopes: list[str], *, for_upload: bool = False):
         raise GoogleChatError(
             "Could not load configured Google service-account credentials."
         ) from exc
-    if for_upload:
-        if not settings.google_chat_impersonated_user:
-            raise GoogleChatError(
-                "Google Chat file upload requires a delegated Workspace user; configure "
-                "GOOGLE_CHAT_IMPERSONATED_USER and domain-wide delegation."
-            )
-        credentials = credentials.with_subject(settings.google_chat_impersonated_user)
     return credentials
-
-
-def upload_chat_attachment(space_name: str, filename: str, content: bytes) -> dict:
-    """Upload a workbook using the user-authenticated scope Chat requires for media."""
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaIoBaseUpload
-
-    credentials = service_credentials([CHAT_UPLOAD_SCOPE], for_upload=True)
-    chat = build("chat", "v1", credentials=credentials, cache_discovery=False)
-    media = MediaIoBaseUpload(
-        BytesIO(content),
-        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        resumable=False,
-    )
-    try:
-        return (
-            chat.media()
-            .upload(parent=space_name, body={"filename": filename}, media_body=media)
-            .execute()
-        )
-    except Exception as exc:
-        raise GoogleChatError("Google Chat could not upload the completed workbook.") from exc
 
 
 def send_chat_message(
@@ -158,34 +127,6 @@ def is_simple_greeting(event: dict) -> bool:
     while words and words[-1] in {"estimator", "bot", "there"}:
         words.pop()
     return " ".join(words) in _GREETINGS
-
-
-def send_chat_attachment_message(
-    space_name: str,
-    attachment_reference: dict,
-    text: str,
-    *,
-    request_id: str,
-    thread_name: str = "",
-) -> dict:
-    """Attach uploaded media; Chat requires user-authenticated message creation here."""
-    from googleapiclient.discovery import build
-
-    credentials = service_credentials([CHAT_UPLOAD_SCOPE], for_upload=True)
-    chat = build("chat", "v1", credentials=credentials, cache_discovery=False)
-    attachment = attachment_reference.get("attachmentDataRef", attachment_reference)
-    body = {"text": text, "attachment": [attachment]}
-    if thread_name:
-        body["thread"] = {"name": thread_name}
-    try:
-        return (
-            chat.spaces()
-            .messages()
-            .create(parent=space_name, body=body, requestId=request_id)
-            .execute(num_retries=2)
-        )
-    except Exception as exc:
-        raise GoogleChatError("Google Chat could not deliver the workbook attachment.") from exc
 
 
 def download_chat_attachment(resource_name: str) -> bytes:

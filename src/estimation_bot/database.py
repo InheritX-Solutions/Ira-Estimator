@@ -1,22 +1,30 @@
-import hashlib
+"""PostgreSQL persistence: estimation history, durable Chat jobs, usage limits, downloads.
+
+Schema changes are applied with the SQL files in migrations/ (001-005). The
+app checks the schema at startup and refuses to run against an older one.
+"""
+
+from __future__ import annotations
+
 import json
 import logging
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
-    Boolean,
     DateTime,
     ForeignKey,
     Integer,
     LargeBinary,
     String,
     Text,
-    UniqueConstraint,
     create_engine,
     delete,
     inspect,
+    or_,
     select,
     text,
+    update,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -26,8 +34,17 @@ from .config import settings
 log = logging.getLogger(__name__)
 _engine = None
 _sessions = None
-_clarifications_enabled = False
-_downloads_enabled = False
+
+REQUIRED_SCHEMA = {
+    "estimations": {"id", "project_name", "result_json", "channel", "delivery_status"},
+    "workbook_downloads": {"token_hash", "estimate_id", "content", "expires_at", "requester_email"},
+    "estimation_jobs": {"idempotency_key", "state", "attempts", "lease_expires_at", "payload_json"},
+    "usage_counters": {"usage_date", "scope", "request_count"},
+}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -35,84 +52,19 @@ class Base(DeclarativeBase):
 
 
 class EstimationRecord(Base):
+    """Estimation history; never deleted by the application."""
+
     __tablename__ = "estimations"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC)
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     project_name: Mapped[str] = mapped_column(String(250))
     result_json: Mapped[str] = mapped_column(Text)
     channel: Mapped[str] = mapped_column(String(32), default="message", nullable=False)
     delivery_status: Mapped[str] = mapped_column(String(24), default="completed", nullable=False)
 
 
-class ChatClarificationSession(Base):
-    __tablename__ = "chat_clarification_sessions"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    original_estimate_id: Mapped[str] = mapped_column(
-        ForeignKey("estimations.id", ondelete="RESTRICT"), nullable=False
-    )
-    latest_estimate_id: Mapped[str] = mapped_column(
-        ForeignKey("estimations.id", ondelete="RESTRICT"), nullable=False
-    )
-    space_name: Mapped[str] = mapped_column(Text, nullable=False)
-    thread_name: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    message_name: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
-    requester_name: Mapped[str] = mapped_column(Text, nullable=False)
-    requester_email: Mapped[str] = mapped_column(String(320), default="", nullable=False)
-    source_text: Mapped[str] = mapped_column(Text, nullable=False)
-    scope_json: Mapped[str] = mapped_column(Text, nullable=False)
-    questions_json: Mapped[str] = mapped_column(Text, nullable=False)
-    answers_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
-    pending_scope_json: Mapped[str | None] = mapped_column(Text)
-    pending_answers_json: Mapped[str | None] = mapped_column(Text)
-    pending_event_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
-    status: Mapped[str] = mapped_column(String(24), default="awaiting_answers", nullable=False)
-    version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    revision_number: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
-    )
-
-
-class ChatEstimateRevision(Base):
-    __tablename__ = "chat_estimate_revisions"
-    __table_args__ = (UniqueConstraint("session_id", "revision_number"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    session_id: Mapped[str] = mapped_column(
-        ForeignKey("chat_clarification_sessions.id", ondelete="RESTRICT"), nullable=False
-    )
-    revision_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    estimate_id: Mapped[str] = mapped_column(
-        ForeignKey("estimations.id", ondelete="RESTRICT"), nullable=False
-    )
-    scope_json: Mapped[str] = mapped_column(Text, nullable=False)
-    questions_json: Mapped[str] = mapped_column(Text, nullable=False)
-    answers_json: Mapped[str] = mapped_column(Text, nullable=False)
-    effort_changed: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
-    )
-
-
-class ChatClarificationSubmission(Base):
-    __tablename__ = "chat_clarification_submissions"
-    event_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
-    session_id: Mapped[str] = mapped_column(
-        ForeignKey("chat_clarification_sessions.id", ondelete="RESTRICT"), nullable=False
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
-    )
-
-
 class WorkbookDownload(Base):
-    """A completed workbook offered through an expiring link; only the token hash is kept."""
+    """A completed sheet behind an expiring link; only the token's hash is kept."""
 
     __tablename__ = "workbook_downloads"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -123,550 +75,367 @@ class WorkbookDownload(Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
-    )
+    requester_email: Mapped[str] = mapped_column(String(320), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     download_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_downloaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class EstimationJob(Base):
+    """One Chat request, accepted durably before Chat is answered."""
+
+    __tablename__ = "estimation_jobs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), default="queued", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    payload_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    requester_email: Mapped[str] = mapped_column(String(320), default="", nullable=False)
+    space_name: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    thread_name: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    estimate_id: Mapped[str | None] = mapped_column(
+        ForeignKey("estimations.id", ondelete="RESTRICT")
+    )
+    error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class UsageCounter(Base):
+    __tablename__ = "usage_counters"
+    usage_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(330), primary_key=True)
+    request_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+# --------------------------------------------------------------------------- lifecycle
+
+
 def initialize() -> None:
-    global _engine, _sessions, _clarifications_enabled, _downloads_enabled
+    global _engine, _sessions
     if not settings.database_url:
-        log.info("Database not configured; persistence disabled")
+        log.warning("DATABASE_URL / DB_* not configured; Google Chat estimation is unavailable")
         return
-    _engine = create_engine(settings.database_url, pool_pre_ping=True)
-    _sessions = sessionmaker(_engine)
+    engine = create_engine(settings.database_url, pool_pre_ping=True)
     try:
-        with _engine.connect() as connection:
+        with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-        if not inspect(_engine).has_table("estimations"):
-            raise RuntimeError(
-                "Database is reachable, but the estimations migration has not been applied"
+        inspector = inspect(engine)
+        for table, columns in REQUIRED_SCHEMA.items():
+            actual = (
+                {column["name"] for column in inspector.get_columns(table)}
+                if inspector.has_table(table)
+                else set()
             )
-        required = {
-            "id",
-            "created_at",
-            "project_name",
-            "result_json",
-            "channel",
-            "delivery_status",
-        }
-        actual = {column["name"] for column in inspect(_engine).get_columns("estimations")}
-        if not required.issubset(actual):
-            raise RuntimeError("The estimations table does not match the required migration schema")
-        clarification_tables = (
-            "chat_clarification_sessions",
-            "chat_estimate_revisions",
-            "chat_clarification_submissions",
-        )
-        _clarifications_enabled = all(
-            inspect(_engine).has_table(table_name) for table_name in clarification_tables
-        )
-        if not _clarifications_enabled:
-            log.warning("Chat clarification workflow is disabled until migration 003 is applied")
-        _downloads_enabled = inspect(_engine).has_table("workbook_downloads")
-        if not _downloads_enabled:
-            log.warning("Workbook download links are disabled until migration 004 is applied")
+            if not columns <= actual:
+                raise RuntimeError(
+                    f"Database table '{table}' is missing or outdated; apply migrations 001-005."
+                )
+    except RuntimeError:
+        engine.dispose()
+        raise
     except Exception as exc:
-        _engine.dispose()
-        _engine = None
-        _sessions = None
-        if isinstance(exc, RuntimeError):
-            raise
-        log.error(
-            "Database connection check failed (credentials and connection details are not logged)"
-        )
+        engine.dispose()
+        log.error("Database connection check failed (connection details are not logged)")
         raise RuntimeError("Could not connect to the configured PostgreSQL database") from exc
+    _engine, _sessions = engine, sessionmaker(engine)
+
+
+def use_engine(engine) -> None:
+    """Point the app at an already-created engine (tests and scripts)."""
+    global _engine, _sessions
+    _engine, _sessions = engine, sessionmaker(engine)
+
+
+def available() -> bool:
+    return _sessions is not None
+
+
+def _require():
+    if _sessions is None:
+        raise RuntimeError("The database is not configured.")
+    return _sessions
+
+
+def close_database() -> None:
+    global _engine, _sessions
+    if _engine is not None:
+        _engine.dispose()
+    _engine = _sessions = None
+
+
+# --------------------------------------------------------------------------- estimates
 
 
 def persist(
     estimate_id: str,
     project_name: str,
     result_json: str,
-    channel: str = "message",
+    channel: str = "api",
     delivery_status: str = "completed",
-) -> None:
-    if not settings.database_url:
-        return
+) -> bool:
+    """Save an estimate once; an existing record is never overwritten. True if saved."""
     if _sessions is None:
-        raise RuntimeError("Database was not initialized")
+        return False
     try:
         with _sessions.begin() as session:
-            existing = session.get(EstimationRecord, estimate_id)
-            if existing is not None:
-                if existing.project_name == project_name and existing.result_json == result_json:
-                    if existing.channel != channel:
-                        raise RuntimeError(
-                            "Idempotency key was already used by a different channel"
-                        )
-                    return
-                raise RuntimeError(
-                    "Idempotency key was already used for a different estimate result"
-                )
+            if session.get(EstimationRecord, estimate_id) is not None:
+                return False
             session.add(
                 EstimationRecord(
                     id=estimate_id,
-                    project_name=project_name,
+                    project_name=project_name[:250],
                     result_json=result_json,
                     channel=channel,
                     delivery_status=delivery_status,
                 )
             )
     except IntegrityError:
-        # A concurrent request may have committed the same idempotent record.
-        with _sessions() as session:
-            existing = session.get(EstimationRecord, estimate_id)
-            if (
-                existing is not None
-                and existing.project_name == project_name
-                and existing.result_json == result_json
-                and existing.channel == channel
-            ):
-                return
-        raise RuntimeError("Concurrent estimate persistence conflicted with a different result")
+        return False  # A concurrent request saved this estimate first.
+    return True
 
 
-def update_delivery_status(estimate_id: str, delivery_status: str) -> None:
-    if delivery_status not in {"pending", "completed", "failed"}:
-        raise ValueError("Unsupported estimate delivery status")
-    if not settings.database_url:
-        return
-    if _sessions is None:
-        raise RuntimeError("Database was not initialized")
-    with _sessions.begin() as session:
-        record = session.get(EstimationRecord, estimate_id)
-        if record is None:
-            raise RuntimeError("Cannot update delivery status for a missing estimate record")
-        record.delivery_status = delivery_status
+# --------------------------------------------------------------------------- jobs
 
 
-def create_clarification_session(
-    *,
-    session_id: str,
-    estimate_id: str,
-    space_name: str,
-    thread_name: str,
-    message_name: str,
-    requester_name: str,
-    requester_email: str,
-    source_text: str,
-    scope_json: str,
-    questions: list[str],
-) -> list[dict[str, str | bool]]:
-    """Save durable context and immutable initial snapshot for a Chat estimate."""
-    if not settings.database_url or _sessions is None or not _clarifications_enabled:
-        return []
-    now = datetime.now(UTC)
-    question_items = [
-        {"id": f"q{index + 1}", "text": str(question), "resolved": False}
-        for index, question in enumerate(questions)
-    ]
-    with _sessions.begin() as session:
-        if session.get(EstimationRecord, estimate_id) is None:
-            raise RuntimeError("Cannot create a clarification session for a missing estimate")
-        existing = session.get(ChatClarificationSession, session_id)
-        if existing is not None:
-            if (
-                existing.original_estimate_id != estimate_id
-                or existing.space_name != space_name
-                or existing.message_name != message_name
-                or existing.requester_name != requester_name
-            ):
-                raise RuntimeError("Clarification session identity was reused for another request")
-            return json.loads(existing.questions_json)
-        session.add(
-            ChatClarificationSession(
-                id=session_id,
-                original_estimate_id=estimate_id,
-                latest_estimate_id=estimate_id,
-                space_name=space_name,
-                thread_name=thread_name,
-                message_name=message_name,
-                requester_name=requester_name,
-                requester_email=requester_email,
-                source_text=source_text,
-                scope_json=scope_json,
-                questions_json=json.dumps(question_items, ensure_ascii=False),
-                answers_json="{}",
-                status="awaiting_answers",
-                version=0,
-                revision_number=0,
-                expires_at=now + timedelta(days=30),
-                created_at=now,
+def _job_snapshot(job: EstimationJob) -> dict:
+    return {
+        "id": job.id,
+        "key": job.idempotency_key,
+        "state": job.state,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "payload": json.loads(job.payload_json or "{}"),
+        "requester_email": job.requester_email,
+        "space_name": job.space_name,
+        "thread_name": job.thread_name,
+        "status_message": job.status_message,
+        "estimate_id": job.estimate_id,
+    }
+
+
+def _usage_allowed(session, email: str, now: datetime) -> bool:
+    day = now.strftime("%Y-%m-%d")
+    limits = (
+        (f"user:{email.casefold()}", settings.daily_user_estimate_limit),
+        ("global", settings.daily_global_estimate_limit),
+    )
+    counters = []
+    for scope, limit in limits:
+        counter = session.get(UsageCounter, (day, scope))
+        if counter is None:
+            counter = UsageCounter(usage_date=day, scope=scope, request_count=0)
+            session.add(counter)
+        if limit and counter.request_count >= limit:
+            return False
+        counters.append(counter)
+    for counter in counters:
+        counter.request_count += 1
+    return True
+
+
+def enqueue_job(
+    key: str, payload: dict, *, requester_email: str, space_name: str, thread_name: str
+) -> str:
+    """Store a request durably. Returns 'created', 'duplicate' or 'limited'."""
+    sessions = _require()
+    now = _now()
+    try:
+        with sessions.begin() as session:
+            if session.scalar(select(EstimationJob.id).where(EstimationJob.idempotency_key == key)):
+                return "duplicate"
+            if not _usage_allowed(session, requester_email, now):
+                return "limited"
+            session.add(
+                EstimationJob(
+                    id=str(uuid.uuid4()),
+                    idempotency_key=key,
+                    max_attempts=settings.job_max_attempts,
+                    payload_json=json.dumps(payload, ensure_ascii=False),
+                    requester_email=requester_email,
+                    space_name=space_name,
+                    thread_name=thread_name,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    except IntegrityError:
+        return "duplicate"  # A concurrent delivery of the same event won the insert.
+    return "created"
+
+
+def claim_job(lease_seconds: int) -> dict | None:
+    """Claim the oldest queued job, or one whose worker stopped (expired lease)."""
+    sessions = _require()
+    now = _now()
+    with sessions.begin() as session:
+        query = (
+            select(EstimationJob)
+            .where(
+                or_(
+                    EstimationJob.state == "queued",
+                    (EstimationJob.state == "processing") & (EstimationJob.lease_expires_at < now),
+                )
+            )
+            .order_by(EstimationJob.created_at, EstimationJob.id)
+            .limit(1)
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            query = query.with_for_update(skip_locked=True)
+        job = session.scalar(query)
+        if job is None:
+            return None
+        claimed = session.execute(
+            update(EstimationJob)
+            .where(EstimationJob.id == job.id, EstimationJob.state == job.state)
+            .where(
+                or_(
+                    EstimationJob.lease_expires_at.is_(None),
+                    EstimationJob.lease_expires_at == job.lease_expires_at,
+                )
+            )
+            .values(
+                state="processing",
+                attempts=EstimationJob.attempts + 1,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
                 updated_at=now,
             )
+        ).rowcount
+        if not claimed:
+            return None
+        session.refresh(job)
+        return _job_snapshot(job)
+
+
+def renew_lease(job_id: str, lease_seconds: int) -> None:
+    with _require().begin() as session:
+        session.execute(
+            update(EstimationJob)
+            .where(EstimationJob.id == job_id, EstimationJob.state == "processing")
+            .values(lease_expires_at=_now() + timedelta(seconds=lease_seconds), updated_at=_now())
         )
-        session.add(
-            ChatEstimateRevision(
-                session_id=session_id,
-                revision_number=0,
-                estimate_id=estimate_id,
-                scope_json=scope_json,
-                questions_json=json.dumps(question_items, ensure_ascii=False),
-                answers_json="{}",
-                effort_changed=False,
-                created_at=now,
+
+
+def set_status_message(job_id: str, message_name: str) -> None:
+    with _require().begin() as session:
+        session.execute(
+            update(EstimationJob)
+            .where(EstimationJob.id == job_id)
+            .values(status_message=message_name, updated_at=_now())
+        )
+
+
+def finish_job(job_id: str, state: str, error: str = "") -> None:
+    """Mark a job completed, failed or queued again. Finished jobs drop their payload."""
+    if state not in {"completed", "failed", "queued"}:
+        raise ValueError("Unsupported job state")
+    values: dict = {"state": state, "error": error[:2000], "updated_at": _now()}
+    if state == "queued":
+        values["lease_expires_at"] = None
+    else:
+        values.update(payload_json="{}", completed_at=_now(), lease_expires_at=None)
+    with _require().begin() as session:
+        session.execute(update(EstimationJob).where(EstimationJob.id == job_id).values(**values))
+
+
+def save_job_result(
+    job_id: str,
+    estimate_id: str,
+    project_name: str,
+    result_json: str,
+    channel: str,
+    download: dict | None,
+) -> None:
+    """Save the estimate (and its download) and link it to the job, atomically."""
+    with _require().begin() as session:
+        if session.get(EstimationRecord, estimate_id) is None:
+            session.add(
+                EstimationRecord(
+                    id=estimate_id,
+                    project_name=project_name[:250],
+                    result_json=result_json,
+                    channel=channel,
+                    delivery_status="pending",
+                )
             )
+        if download is not None:
+            session.add(WorkbookDownload(id=str(uuid.uuid4()), estimate_id=estimate_id, **download))
+        session.execute(
+            update(EstimationJob)
+            .where(EstimationJob.id == job_id)
+            .values(estimate_id=estimate_id, updated_at=_now())
         )
-    return question_items
 
 
-def load_clarification_session(session_id: str) -> dict | None:
-    """Load a session for a trusted internal worker; never expose through an API route."""
-    if _sessions is None or not _clarifications_enabled:
-        return None
-    with _sessions() as session:
-        item = session.get(ChatClarificationSession, session_id)
-        return _clarification_snapshot(item) if item is not None else None
-
-
-def prepare_clarification_dialog(
-    session_id: str, *, space_name: str, requester_name: str
-) -> tuple[str, dict | None]:
-    """Authorize a dialog and recover a worker interrupted beyond its lease."""
-    if _sessions is None or not _clarifications_enabled:
-        return "unavailable", None
-    now = datetime.now(UTC)
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if item is None or item.space_name != space_name or item.requester_name != requester_name:
-            return "unauthorized_or_expired", None
-        if _expired(item.expires_at, now):
-            return "expired", None
-        if item.status == "processing":
-            started = item.processing_started_at
-            if started is not None and started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
-            if started is not None and now - started < timedelta(minutes=5):
-                return "processing", _clarification_snapshot(item)
-            if item.pending_scope_json:
-                return "recoverable", _clarification_snapshot(item)
-            if item.pending_answers_json:
-                saved = json.loads(item.answers_json)
-                saved.update(json.loads(item.pending_answers_json))
-                item.answers_json = json.dumps(saved, ensure_ascii=False)
-            item.pending_answers_json = None
-            item.pending_event_hash = None
-            item.status = "awaiting_answers"
-            item.processing_started_at = None
-            item.version += 1
-            item.updated_at = now
-        if item.status == "delivery_pending":
-            return "delivery_pending", _clarification_snapshot(item)
-        if item.status != "awaiting_answers":
-            return "inactive", _clarification_snapshot(item)
-        return "ready", _clarification_snapshot(item)
-
-
-def get_estimate_result(estimate_id: str) -> str | None:
-    if _sessions is None or not _clarifications_enabled:
-        return None
-    with _sessions() as session:
+def load_estimate(estimate_id: str) -> str | None:
+    with _require()() as session:
         record = session.get(EstimationRecord, estimate_id)
         return record.result_json if record is not None else None
 
 
-def _clarification_snapshot(item: ChatClarificationSession) -> dict:
-    questions = json.loads(item.questions_json)
-    answers = json.loads(item.answers_json)
-    return {
-        "id": item.id,
-        "original_estimate_id": item.original_estimate_id,
-        "latest_estimate_id": item.latest_estimate_id,
-        "space_name": item.space_name,
-        "thread_name": item.thread_name,
-        "message_name": item.message_name,
-        "requester_name": item.requester_name,
-        "requester_email": item.requester_email,
-        "source_text": item.source_text,
-        "scope_json": item.scope_json,
-        "questions": questions,
-        "pending_questions": [
-            question for question in questions if not question.get("resolved", False)
-        ],
-        "answers": answers,
-        "pending_scope_json": item.pending_scope_json,
-        "pending_answers_json": item.pending_answers_json,
-        "pending_event_hash": item.pending_event_hash,
-        "status": item.status,
-        "version": item.version,
-        "revision_number": item.revision_number,
-        "processing_started_at": item.processing_started_at,
-    }
+def set_delivery_status(estimate_id: str, status: str) -> None:
+    if status not in {"pending", "completed", "failed"}:
+        raise ValueError("Unsupported delivery status")
+    with _require().begin() as session:
+        session.execute(
+            update(EstimationRecord)
+            .where(EstimationRecord.id == estimate_id)
+            .values(delivery_status=status)
+        )
 
 
-def _expired(expires_at: datetime, now: datetime) -> bool:
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    return expires_at <= now
+# --------------------------------------------------------------------------- downloads
 
 
-def claim_clarification_submission(
-    *,
-    session_id: str,
-    space_name: str,
-    message_name: str,
-    requester_name: str,
-    expected_version: int,
-    answers: dict[str, str],
-    event_identity: str,
-) -> tuple[str, dict | None]:
-    """Atomically claim one submission; repeated or concurrent events do not run twice."""
-    if _sessions is None or not _clarifications_enabled:
-        return "unavailable", None
-    event_hash = hashlib.sha256(event_identity.encode("utf-8")).hexdigest()
-    now = datetime.now(UTC)
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if (
-            item is None
-            or item.space_name != space_name
-            or item.message_name != message_name
-            or item.requester_name != requester_name
-            or _expired(item.expires_at, now)
-        ):
-            return "unauthorized_or_expired", None
-        if session.get(ChatClarificationSubmission, event_hash) is not None:
-            return "duplicate", _clarification_snapshot(item)
-        if item.version != expected_version:
-            return "stale", _clarification_snapshot(item)
-        allowed_answers = {
-            str(question["id"])
-            for question in json.loads(item.questions_json)
-            if not question.get("resolved", False)
-        }
-        if set(answers) - allowed_answers:
-            return "invalid_answers", _clarification_snapshot(item)
-        if item.status == "processing":
-            started = item.processing_started_at
-            if started is not None and started.tzinfo is None:
-                started = started.replace(tzinfo=UTC)
-            if started is not None and now - started < timedelta(minutes=5):
-                return "processing", _clarification_snapshot(item)
-            if item.pending_scope_json:
-                return "recoverable", _clarification_snapshot(item)
-            # The process may have stopped before saving a provider response. A retry
-            # can repeat that request, but all further retries remain user-triggered.
-        if item.status not in {"awaiting_answers", "processing"}:
-            return "inactive", _clarification_snapshot(item)
-        if not any(value.strip() for value in answers.values()):
-            return "empty", _clarification_snapshot(item)
-        session.add(ChatClarificationSubmission(event_hash=event_hash, session_id=session_id))
-        item.pending_answers_json = json.dumps(answers, ensure_ascii=False)
-        item.pending_event_hash = event_hash
-        item.pending_scope_json = None
-        item.status = "processing"
-        item.version += 1
-        item.processing_started_at = now
-        item.updated_at = now
-        return "claimed", _clarification_snapshot(item)
+def rotate_download_token(estimate_id: str, new_token_hash: str) -> tuple[str, datetime] | None:
+    """Give an estimate's saved file a new link (the old token is never stored)."""
+    with _require().begin() as session:
+        item = session.scalar(
+            select(WorkbookDownload).where(WorkbookDownload.estimate_id == estimate_id)
+        )
+        if item is None:
+            return None
+        item.token_hash = new_token_hash
+        return item.filename, item.expires_at
 
 
-def save_clarification_analysis(session_id: str, event_hash: str, scope_json: str) -> bool:
-    if _sessions is None or not _clarifications_enabled:
-        return False
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if item is None or item.status != "processing" or item.pending_event_hash != event_hash:
-            return False
-        item.pending_scope_json = scope_json
-        item.updated_at = datetime.now(UTC)
-        return True
-
-
-def load_pending_clarification(session_id: str, event_hash: str) -> dict | None:
-    if _sessions is None or not _clarifications_enabled:
+def find_download(token_hash: str, now: datetime) -> dict | None:
+    """Metadata of an unexpired download (without the file)."""
+    if _sessions is None:
         return None
     with _sessions() as session:
-        item = session.get(ChatClarificationSession, session_id)
-        if item is None or item.status != "processing" or item.pending_event_hash != event_hash:
-            return None
-        return _clarification_snapshot(item)
-
-
-def complete_clarification_submission(
-    *,
-    session_id: str,
-    event_hash: str,
-    estimate_id: str,
-    estimate_json: str,
-    scope_json: str,
-    question_items: list[dict[str, str | bool]],
-    answers: dict[str, str],
-    effort_changed: bool,
-) -> str:
-    """Commit estimate history and session state in one transaction."""
-    if _sessions is None or not _clarifications_enabled:
-        raise RuntimeError("Database is required for clarification updates")
-    now = datetime.now(UTC)
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if item is None or item.status != "processing" or item.pending_event_hash != event_hash:
-            raise RuntimeError("Clarification submission is no longer current")
-        previous_estimate_id = item.latest_estimate_id
-        if estimate_id != previous_estimate_id:
-            result = json.loads(estimate_json)
-            session.add(
-                EstimationRecord(
-                    id=estimate_id,
-                    project_name=result["project_name"],
-                    result_json=estimate_json,
-                    channel="google_chat_message",
-                    delivery_status="pending",
-                )
-            )
-        next_revision = item.revision_number + 1
-        session.add(
-            ChatEstimateRevision(
-                session_id=session_id,
-                revision_number=next_revision,
-                estimate_id=estimate_id,
-                scope_json=scope_json,
-                questions_json=json.dumps(question_items, ensure_ascii=False),
-                answers_json=json.dumps(answers, ensure_ascii=False),
-                effort_changed=effort_changed,
-                created_at=now,
-            )
-        )
-        item.latest_estimate_id = estimate_id
-        item.scope_json = scope_json
-        item.questions_json = json.dumps(question_items, ensure_ascii=False)
-        item.answers_json = json.dumps(answers, ensure_ascii=False)
-        item.source_text = (
-            ""
-            if all(question.get("resolved", False) for question in question_items)
-            else item.source_text
-        )
-        item.revision_number = next_revision
-        item.pending_scope_json = None
-        item.pending_answers_json = None
-        item.status = "delivery_pending"
-        item.updated_at = now
-        return previous_estimate_id
-
-
-def finish_clarification_delivery(session_id: str, *, has_questions: bool) -> None:
-    if _sessions is None or not _clarifications_enabled:
-        return
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if item is None or item.status != "delivery_pending":
-            return
-        item.status = "awaiting_answers" if has_questions else "completed"
-        item.pending_event_hash = None
-        item.processing_started_at = None
-        item.updated_at = datetime.now(UTC)
-
-
-def fail_clarification_submission(session_id: str, event_hash: str) -> None:
-    if _sessions is None or not _clarifications_enabled:
-        return
-    with _sessions.begin() as session:
-        item = session.execute(
-            select(ChatClarificationSession)
-            .where(ChatClarificationSession.id == session_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if (
-            item is not None
-            and item.status == "processing"
-            and item.pending_event_hash == event_hash
-        ):
-            submission = session.get(ChatClarificationSubmission, event_hash)
-            if submission is not None:
-                session.delete(submission)
-            if item.pending_answers_json:
-                saved = json.loads(item.answers_json)
-                saved.update(json.loads(item.pending_answers_json))
-                item.answers_json = json.dumps(saved, ensure_ascii=False)
-            item.pending_scope_json = None
-            item.pending_answers_json = None
-            item.pending_event_hash = None
-            item.status = "awaiting_answers"
-            item.processing_started_at = None
-            item.updated_at = datetime.now(UTC)
-
-
-def downloads_enabled() -> bool:
-    return _sessions is not None and _downloads_enabled
-
-
-def save_workbook_download(
-    download_id: str,
-    token_hash: str,
-    estimate_id: str,
-    filename: str,
-    content: bytes,
-    expires_at: datetime,
-) -> None:
-    if not downloads_enabled():
-        raise RuntimeError("Workbook download links require migration 004")
-    with _sessions.begin() as session:
-        session.add(
-            WorkbookDownload(
-                id=download_id,
-                token_hash=token_hash,
-                estimate_id=estimate_id,
-                filename=filename,
-                content=content,
-                size_bytes=len(content),
-                expires_at=expires_at,
-            )
-        )
-
-
-def load_workbook_download(token_hash: str, now: datetime) -> tuple[str, bytes] | None:
-    """Return an unexpired file and record the download; expired links return None."""
-    if not downloads_enabled():
-        return None
-    with _sessions.begin() as session:
         item = session.scalar(
             select(WorkbookDownload).where(WorkbookDownload.token_hash == token_hash)
         )
-        if item is None or _expired(item.expires_at, now):
+        if item is None or _as_utc(item.expires_at) <= now:
             return None
+        return {"id": item.id, "filename": item.filename, "requester_email": item.requester_email}
+
+
+def read_download(download_id: str) -> bytes:
+    """Return the file and record the download."""
+    with _require().begin() as session:
+        item = session.get(WorkbookDownload, download_id)
+        if item is None:
+            raise LookupError("download removed")
         item.download_count += 1
-        item.last_downloaded_at = now
-        return item.filename, bytes(item.content)
+        item.last_downloaded_at = _now()
+        return bytes(item.content)
 
 
 def delete_expired_downloads(now: datetime) -> int:
-    """Delete expired files only; their estimation records are kept as history."""
-    if not downloads_enabled():
+    """Delete expired files only; their estimation records stay as history."""
+    if _sessions is None:
         return 0
     with _sessions.begin() as session:
         result = session.execute(delete(WorkbookDownload).where(WorkbookDownload.expires_at <= now))
         return result.rowcount or 0
 
 
-def close_database() -> None:
-    """Dispose the configured pool during application shutdown."""
-    global _engine, _sessions, _clarifications_enabled, _downloads_enabled
-    if _engine is not None:
-        _engine.dispose()
-    _engine = None
-    _sessions = None
-    _clarifications_enabled = False
-    _downloads_enabled = False
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)

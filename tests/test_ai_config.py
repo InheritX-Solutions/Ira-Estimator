@@ -1,4 +1,4 @@
-import asyncio
+"""AI request building and settings validation. No network access."""
 
 import pytest
 from pydantic import ValidationError
@@ -6,107 +6,62 @@ from pydantic import ValidationError
 from estimation_bot import analyzer
 from estimation_bot.config import Settings
 
+SCHEMA = {
+    "type": "object",
+    "properties": {"units": {"type": "array", "items": {"type": "string"}}},
+}
 
-def test_openai_style_omits_unset_temperature_and_token_limit(monkeypatch):
-    monkeypatch.setattr(analyzer.settings, "ai_model", "configured-model")
-    monkeypatch.setattr(analyzer.settings, "ai_temperature", None)
-    monkeypatch.setattr(analyzer.settings, "ai_max_tokens", None)
-    monkeypatch.setattr(analyzer.settings, "ai_structured_output", "none")
-    _, body, _ = analyzer._request("openai", "scope")
-    assert "temperature" not in body
-    assert "max_completion_tokens" not in body
+
+def _build(style, **settings):
+    return analyzer.build_request(
+        style, "requirements", system_prompt="rules", response_schema=SCHEMA, max_tokens=900
+    )
 
 
 def test_provider_protocol_is_selected_without_changing_business_logic(monkeypatch):
     monkeypatch.setattr(analyzer.settings, "ai_provider", "anthropic")
     monkeypatch.setattr(analyzer.settings, "ai_api_style", "auto")
-    assert analyzer._style() == "anthropic"
+    assert analyzer.api_style() == "anthropic"
     monkeypatch.setattr(analyzer.settings, "ai_provider", "some-compatible-host")
     monkeypatch.setattr(analyzer.settings, "ai_api_style", "openai")
-    assert analyzer._style() == "openai"
+    assert analyzer.api_style() == "openai"
+
+
+def test_temperature_defaults_to_zero_for_consistent_estimates():
+    assert Settings(_env_file=None).ai_temperature == 0
 
 
 def test_model_capability_can_disable_temperature(monkeypatch):
     monkeypatch.setattr(analyzer.settings, "ai_temperature", 0.2)
     monkeypatch.setattr(analyzer.settings, "ai_model_capabilities_json", '{"temperature":false}')
     monkeypatch.setattr(analyzer.settings, "ai_structured_output", "none")
-    _, body, _ = analyzer._request("openai", "scope")
+    _, body, _ = _build("openai")
     assert "temperature" not in body
 
 
-def test_response_parser_accepts_schema_shaped_json_and_markdown_fence():
-    scope = analyzer._parse_scope('```json\n{"project_name":"Demo","tasks":[]}\n```')
-    assert scope.project_name == "Demo"
-    assert scope.tasks == []
-
-
-def test_response_parser_rejects_invalid_task_without_retrying_or_guessing():
-    with pytest.raises(ValidationError):
-        analyzer._parse_scope('{"tasks":[{"task_ref":"t1","description":"missing required name"}]}')
-
-
-def test_ai_custom_baseline_requires_decomposed_effort_justification():
-    invalid = '{"tasks":[{"task_ref":"t1","name":"Build custom workflow","kind":"custom","standard_hours_override":12}]}'
-    with pytest.raises(ValueError, match="not valid for custom work"):
-        analyzer._parse_scope(invalid)
-
-    valid = '{"tasks":[{"task_ref":"t1","name":"Build custom workflow","kind":"custom","standard_hours_override":null,"effort_breakdown":[{"activity":"API implementation","hours":8},{"activity":"validation and tests","hours":4}]}]}'
-    scope = analyzer._parse_scope(valid)
-    assert sum(part.hours for part in scope.tasks[0].effort_breakdown) == 12
-    assert scope.tasks[0].human_hours == 12
-    assert scope.tasks[0].activity_id != "t1"
-
-    missing_breakdown = '{"tasks":[{"task_ref":"t1","name":"Build custom workflow","kind":"custom","standard_hours_override":null,"effort_breakdown":[]}]}'
-    with pytest.raises(ValidationError, match="explicit effort breakdown"):
-        analyzer._parse_scope(missing_breakdown)
-
-
-def test_scope_validation_diagnostics_include_reason_but_not_rejected_input():
-    try:
-        analyzer._parse_scope(
-            '{"tasks":[{"task_ref":"t1","name":"AI assisted task","ai_eligible":true,"technologies":["React"],"private_description":"sensitive text"}]}'
-        )
-    except ValidationError as exc:
-        diagnostics = analyzer._validation_diagnostics(exc)
-    else:
-        raise AssertionError("invalid AI productivity rationale was accepted")
-    assert any(
-        "not permitted" in item or "Extra inputs are not permitted" in item for item in diagnostics
-    )
-    assert all("sensitive text" not in item for item in diagnostics)
-
-
-def test_openrouter_schema_mode_sends_strict_provider_contract(monkeypatch):
+def test_openrouter_schema_mode_sends_a_strict_schema(monkeypatch):
     monkeypatch.setattr(analyzer.settings, "ai_provider", "openrouter")
     monkeypatch.setattr(analyzer.settings, "ai_model", "configured-model")
     monkeypatch.setattr(analyzer.settings, "ai_structured_output", "json_schema")
-    _, body, _ = analyzer._request("openai", "scope")
+    monkeypatch.setattr(analyzer.settings, "ai_openai_max_tokens_field", "max_tokens")
+    _, body, _ = _build("openai")
     schema = body["response_format"]["json_schema"]
     assert schema["strict"] is True
     assert schema["schema"]["additionalProperties"] is False
-    assert "project_name" in schema["schema"]["required"]
-    assert "supporting_source_refs" not in schema["schema"]["properties"]
+    assert schema["schema"]["required"] == ["units"]
     assert body["provider"]["require_parameters"] is True
-    mapping_schema = schema["schema"]["properties"]["technology_column_mappings"]
-    assert mapping_schema["type"] == "array"
-    assert "column_label" in schema["schema"]["$defs"]["TechnologyColumnMapping"]["properties"]
-    task_props = schema["schema"]["$defs"]["Task"]["properties"]
-    assert "activity_id" not in task_props
-    assert "human_hours" not in task_props
-    assert "task_ref" in task_props and "standard_hours_override" in task_props
+    assert body["max_tokens"] == 900
+    assert "additionalProperties" not in SCHEMA  # the caller's schema is not modified
 
 
 def test_anthropic_and_gemini_receive_native_structured_schemas(monkeypatch):
     monkeypatch.setattr(analyzer.settings, "ai_structured_output", "json_schema")
-    monkeypatch.setattr(analyzer.settings, "ai_max_tokens", 2048)
     monkeypatch.setattr(analyzer.settings, "ai_api_key", "offline-key")
-    _, anthropic, headers = analyzer._request("anthropic", "requirements")
-    assert anthropic["output_config"]["format"]["type"] == "json_schema"
+    _, anthropic, headers = _build("anthropic")
     assert anthropic["output_config"]["format"]["schema"]["additionalProperties"] is False
+    assert anthropic["max_tokens"] == 900
     assert headers["x-api-key"] == "offline-key"
-
-    endpoint, gemini, headers = analyzer._request("gemini", "requirements")
-    assert gemini["generationConfig"]["responseMimeType"] == "application/json"
+    endpoint, gemini, headers = _build("gemini")
     assert gemini["generationConfig"]["responseJsonSchema"]["additionalProperties"] is False
     assert headers["x-goog-api-key"] == "offline-key"
     assert "offline-key" not in endpoint
@@ -117,42 +72,49 @@ def test_declared_structured_output_capability_is_enforced(monkeypatch):
     monkeypatch.setattr(
         analyzer.settings, "ai_model_capabilities_json", '{"structured_outputs":false}'
     )
-    with pytest.raises(analyzer.AnalysisError, match="declare structured outputs unsupported"):
-        analyzer._request("openai", "requirements")
+    with pytest.raises(analyzer.AnalysisError, match="structured outputs unsupported"):
+        _build("openai")
 
 
-def test_single_word_input_is_rejected_before_any_model_request():
-    with pytest.raises(analyzer.InsufficientRequirements):
-        asyncio.run(analyzer.analyze("hii"))
+def test_extra_parameters_cannot_override_the_model_or_prompt(monkeypatch):
+    monkeypatch.setattr(analyzer.settings, "ai_extra_params_json", '{"model":"other"}')
+    with pytest.raises(analyzer.AnalysisError, match="cannot override"):
+        _build("openai")
+
+
+def test_response_parser_accepts_json_in_a_markdown_fence():
+    assert analyzer.decode_json('```json\n{"units":[]}\n```') == {"units": []}
 
 
 def test_openrouter_reported_cost_is_used_directly():
-    assert analyzer._cost({"cost": 0.0040198}) == 0.0040198
-    assert analyzer._cost({"cost_details": {"upstream_inference_cost": 0.12}}) == 0.12
-
-
-def test_scope_without_tasks_is_not_estimated():
-    scope = analyzer._parse_scope(
-        '{"project_name":"Small input","tasks":[],"questions":["What should the app do?"]}'
-    )
-    assert not scope.tasks
-    assert scope.questions == ["What should the app do?"]
+    assert analyzer.usage_cost({"cost": 0.0040198}) == 0.0040198
+    assert analyzer.usage_cost({"cost_details": {"upstream_inference_cost": 0.12}}) == 0.12
 
 
 def test_production_google_chat_requires_an_access_allowlist():
     with pytest.raises(ValidationError, match="requires ALLOWED_WORKSPACE_DOMAINS"):
-        Settings(
-            _env_file=None,
-            app_env="production",
-            google_chat_project_number="123456",
-        )
+        Settings(_env_file=None, app_env="production", google_chat_project_number="123456")
     configured = Settings(
         _env_file=None,
         app_env="production",
         google_chat_project_number="123456",
         allowed_workspace_domains="example.com",
     )
-    assert configured.allowed_workspace_domains == "example.com"
+    assert configured.enable_api_docs is False
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"app_env": "production", "enable_api_docs": True}, "ENABLE_API_DOCS"),
+        ({"api_key": "short"}, "API_KEY"),
+        ({"job_workers": 0}, "JOB_WORKERS"),
+        ({"daily_user_estimate_limit": -1}, "Daily estimate limits"),
+    ],
+)
+def test_unsafe_settings_are_rejected(values, message):
+    with pytest.raises(ValidationError, match=message):
+        Settings(_env_file=None, allowed_workspace_domains="example.com", **values)
 
 
 def test_google_chat_accepts_only_one_service_account_source():

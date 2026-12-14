@@ -1,347 +1,166 @@
+"""Estimation history, durable jobs and usage limits (SQLite here; PostgreSQL when configured)."""
+
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, select, text, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from estimation_bot import database
 
-
-def test_persist_is_idempotent_and_rejects_reused_identity_with_different_content(
-    tmp_path, monkeypatch
-):
-    engine = create_engine(f"sqlite:///{tmp_path / 'isolated-estimation-test.sqlite3'}")
-    database.Base.metadata.create_all(engine)
-    monkeypatch.setattr(database, "_engine", engine)
-    monkeypatch.setattr(database, "_sessions", sessionmaker(engine))
-    monkeypatch.setattr(database.settings, "database_url", "sqlite://isolated-test")
-
-    database.persist("request-id", "Test project", '{"total": 8}')
-    database.persist("request-id", "Test project", '{"total": 8}')
-    with database._sessions() as session:
-        rows = session.scalars(select(database.EstimationRecord)).all()
-    assert len(rows) == 1
-
-    try:
-        database.persist("request-id", "Different project", '{"total": 9}')
-    except RuntimeError as exc:
-        assert "different estimate result" in str(exc)
-    else:
-        raise AssertionError("Idempotency identity reuse must not overwrite history")
-    database.close_database()
+MIGRATIONS = Path(__file__).parents[1] / "migrations"
 
 
-def test_chat_clarification_sessions_protect_context_and_preserve_immutable_history(
-    tmp_path, monkeypatch
-):
-    engine = create_engine(f"sqlite:///{tmp_path / 'clarification-session.sqlite3'}")
-    database.Base.metadata.create_all(engine)
-    monkeypatch.setattr(database, "_engine", engine)
-    monkeypatch.setattr(database, "_sessions", sessionmaker(engine))
-    monkeypatch.setattr(database, "_clarifications_enabled", True)
-    monkeypatch.setattr(database.settings, "database_url", "sqlite://clarification-test")
-
-    initial_id = str(uuid4())
-    database.persist(
-        initial_id, "Context project", '{"project_name":"Context project"}', "google_chat_message"
+def _sql(path: Path) -> str:
+    """A migration without its own BEGIN/COMMIT (the test runs it in a transaction)."""
+    return re.sub(
+        r"^\s*(BEGIN|COMMIT);\s*$", "", path.read_text(encoding="utf-8"), flags=re.MULTILINE
     )
-    questions = [
-        {"id": "q1", "text": "Which frontend framework?"},
-        {"id": "q2", "text": "Which hosting provider?"},
-    ]
-    session_id = str(uuid4())
-    database.create_clarification_session(
-        session_id=session_id,
-        estimate_id=initial_id,
-        space_name="spaces/authorized",
-        thread_name="spaces/authorized/threads/t1",
-        message_name="spaces/authorized/messages/m1",
-        requester_name="users/requester",
-        requester_email="requester@example.com",
-        source_text="Build a web portal.",
-        scope_json="{}",
-        questions=[item["text"] for item in questions],
-    )
-    status, claimed = database.claim_clarification_submission(
-        session_id=session_id,
-        space_name="spaces/authorized",
-        message_name="spaces/authorized/messages/m1",
-        requester_name="users/requester",
-        expected_version=0,
-        answers={"q1": "React"},
-        event_identity="session-v0-answer-q1",
-    )
-    assert status == "claimed"
-    event_hash = claimed["pending_event_hash"]
-    duplicate_status, _ = database.claim_clarification_submission(
-        session_id=session_id,
-        space_name="spaces/authorized",
-        message_name="spaces/authorized/messages/m1",
-        requester_name="users/requester",
-        expected_version=0,
-        answers={"q1": "React"},
-        event_identity="session-v0-answer-q1",
-    )
-    assert duplicate_status == "duplicate"
-    wrong_context, _ = database.claim_clarification_submission(
-        session_id=session_id,
-        space_name="spaces/another",
-        message_name="spaces/authorized/messages/m1",
-        requester_name="users/requester",
-        expected_version=0,
-        answers={"q1": "React"},
-        event_identity="wrong-space",
-    )
-    assert wrong_context == "unauthorized_or_expired"
-
-    database.complete_clarification_submission(
-        session_id=session_id,
-        event_hash=event_hash,
-        estimate_id=initial_id,
-        estimate_json='{"project_name":"Context project","grand_total_hours":20}',
-        scope_json='{"scope_revision":1}',
-        question_items=[
-            {**questions[0], "resolved": True},
-            {**questions[1], "resolved": False},
-        ],
-        answers={"q1": "React"},
-        effort_changed=False,
-    )
-    pending = database.load_clarification_session(session_id)
-    assert [item["id"] for item in pending["pending_questions"]] == ["q2"]
-    database.finish_clarification_delivery(session_id, has_questions=True)
-
-    next_status, next_claim = database.claim_clarification_submission(
-        session_id=session_id,
-        space_name="spaces/authorized",
-        message_name="spaces/authorized/messages/m1",
-        requester_name="users/requester",
-        expected_version=1,
-        answers={"q2": "Google Cloud"},
-        event_identity="session-v1-answer-q2",
-    )
-    assert next_status == "claimed"
-    revision_id = str(uuid4())
-    database.complete_clarification_submission(
-        session_id=session_id,
-        event_hash=next_claim["pending_event_hash"],
-        estimate_id=revision_id,
-        estimate_json='{"project_name":"Context project revised","grand_total_hours":24}',
-        scope_json='{"scope_revision":2}',
-        question_items=[{**item, "resolved": True} for item in questions],
-        answers={"q1": "React", "q2": "Google Cloud"},
-        effort_changed=True,
-    )
-    with database._sessions() as session:
-        revisions = session.scalars(
-            select(database.ChatEstimateRevision)
-            .where(database.ChatEstimateRevision.session_id == session_id)
-            .order_by(database.ChatEstimateRevision.revision_number)
-        ).all()
-        original = session.get(database.EstimationRecord, initial_id)
-        revised = session.get(database.EstimationRecord, revision_id)
-    assert [item.revision_number for item in revisions] == [0, 1, 2]
-    assert revisions[1].estimate_id == initial_id
-    assert revisions[1].effort_changed is False
-    assert revisions[2].estimate_id == revision_id
-    assert revisions[2].effort_changed is True
-    assert original.result_json == '{"project_name":"Context project"}'
-    assert revised.result_json.endswith('"grand_total_hours":24}')
-    database.finish_clarification_delivery(session_id, has_questions=False)
-    assert database.load_clarification_session(session_id)["status"] == "completed"
-    database.close_database()
 
 
-def test_postgres_integration_is_only_enabled_for_an_explicit_isolated_database(monkeypatch):
+def _enqueue(db, key="spaces/s/messages/1", email="a@example.com"):
+    return db.enqueue_job(
+        key,
+        {"message": {"name": key}},
+        requester_email=email,
+        space_name="spaces/s",
+        thread_name="",
+    )
+
+
+def test_persist_is_idempotent_and_never_overwrites_history(db):
+    assert db.persist("id-1", "Project", '{"total": 8}', "api") is True
+    assert db.persist("id-1", "Project", '{"total": 9}', "api") is False
+    with db._sessions() as session:
+        assert len(session.scalars(select(db.EstimationRecord)).all()) == 1
+    assert db.load_estimate("id-1") == '{"total": 8}'
+
+
+def test_a_chat_message_becomes_exactly_one_job(db):
+    assert _enqueue(db) == "created"
+    assert _enqueue(db) == "duplicate"
+    with db._sessions() as session:
+        assert len(session.scalars(select(db.EstimationJob)).all()) == 1
+
+
+def test_claimed_job_is_not_claimed_twice_until_its_lease_expires(db):
+    _enqueue(db)
+    job = db.claim_job(120)
+    assert job["attempts"] == 1 and job["state"] == "processing"
+    assert db.claim_job(120) is None
+    with db._sessions.begin() as session:  # the worker stopped: its lease ran out
+        session.execute(
+            update(db.EstimationJob).values(lease_expires_at=datetime.now(UTC) - timedelta(1))
+        )
+    recovered = db.claim_job(120)
+    assert recovered["id"] == job["id"] and recovered["attempts"] == 2
+
+
+def test_finished_jobs_drop_their_payload_and_requeued_jobs_keep_it(db):
+    _enqueue(db)
+    job = db.claim_job(120)
+    db.finish_job(job["id"], "queued", "network")
+    again = db.claim_job(120)
+    assert again["payload"]["message"]["name"] == "spaces/s/messages/1"
+    db.finish_job(again["id"], "completed")
+    with db._sessions() as session:
+        row = session.get(db.EstimationJob, job["id"])
+    assert row.payload_json == "{}" and row.state == "completed" and row.completed_at
+
+
+def test_job_result_saves_estimate_download_and_link_atomically(db):
+    _enqueue(db)
+    job = db.claim_job(120)
+    download = {
+        "token_hash": "h" * 64,
+        "filename": "x.xlsx",
+        "content": b"file",
+        "size_bytes": 4,
+        "requester_email": "a@example.com",
+        "expires_at": datetime.now(UTC) + timedelta(days=7),
+    }
+    db.save_job_result(job["id"], "est-1", "Project", "{}", "google_chat_sheet", download)
+    assert db.claim_job(120) is None
+    assert db.load_estimate("est-1") == "{}"
+    assert db.find_download("h" * 64, datetime.now(UTC))["requester_email"] == "a@example.com"
+    filename, _expires = db.rotate_download_token("est-1", "n" * 64)
+    assert filename == "x.xlsx"
+    assert db.find_download("h" * 64, datetime.now(UTC)) is None
+    assert db.read_download(db.find_download("n" * 64, datetime.now(UTC))["id"]) == b"file"
+
+
+def test_daily_limits_count_accepted_requests_only(db, monkeypatch):
+    monkeypatch.setattr(database.settings, "daily_user_estimate_limit", 2)
+    monkeypatch.setattr(database.settings, "daily_global_estimate_limit", 3)
+    assert _enqueue(db, "m1") == "created"
+    assert _enqueue(db, "m1") == "duplicate"  # a redelivered event does not count
+    assert _enqueue(db, "m2") == "created"
+    assert _enqueue(db, "m3") == "limited"
+    assert _enqueue(db, "m4", email="b@example.com") == "created"
+    assert _enqueue(db, "m5", email="c@example.com") == "limited"  # global limit
+
+
+def test_expired_downloads_are_deleted_and_history_is_kept(db):
+    db.persist("est-1", "Project", "{}", "api")
+    with db._sessions.begin() as session:
+        for name, days in (("old", -1), ("new", 1)):
+            session.add(
+                db.WorkbookDownload(
+                    id=name,
+                    token_hash=name * 16,
+                    estimate_id="est-1",
+                    filename="x.xlsx",
+                    content=b"x",
+                    size_bytes=1,
+                    expires_at=datetime.now(UTC) + timedelta(days=days),
+                )
+            )
+    assert db.delete_expired_downloads(datetime.now(UTC)) == 1
+    assert db.load_estimate("est-1") == "{}"
+
+
+def test_postgres_migrations_jobs_and_concurrency(monkeypatch):
+    """Runs only against an explicit, disposable PostgreSQL database named estimator_test."""
     url = os.getenv("TEST_DATABASE_URL")
     if not url:
         pytest.skip("Set TEST_DATABASE_URL to an isolated disposable PostgreSQL database")
-    parsed = make_url(url)
-    if parsed.database != "estimator_test":
+    if make_url(url).database != "estimator_test":
         pytest.fail("TEST_DATABASE_URL must target the isolated estimator_test database")
-    if database.settings.database_url and make_url(database.settings.database_url) == parsed:
-        pytest.fail("TEST_DATABASE_URL must differ from the configured application database")
-
-    test_engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 5})
-    record_ids = [str(uuid4()) for _ in range(4)]
-    clarification_id = str(uuid4())
+    if database.settings.database_url and make_url(database.settings.database_url) == make_url(url):
+        pytest.fail("TEST_DATABASE_URL must differ from the application database")
+    engine = create_engine(url, pool_pre_ping=True)
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    with engine.begin() as connection:
+        for migration in sorted(MIGRATIONS.glob("00*.sql")):
+            connection.exec_driver_sql(_sql(migration))
+        assert not connection.execute(
+            text("SELECT to_regclass('chat_clarification_sessions')")
+        ).scalar()
+    with engine.begin() as connection:  # the rollback scripts apply cleanly
+        connection.exec_driver_sql(_sql(MIGRATIONS / "rollback/006_down.sql"))
+        connection.exec_driver_sql(_sql(MIGRATIONS / "006_drop_chat_clarifications.sql"))
+    monkeypatch.setattr(database.settings, "database_url", url)
+    database.initialize()  # the application's own schema check
     try:
-        migration_dir = Path(__file__).parents[1] / "migrations"
-        with test_engine.begin() as connection:
-            for migration in (
-                "001_create_estimations.sql",
-                "002_add_estimation_delivery_state.sql",
-                "003_add_chat_clarification_sessions.sql",
-            ):
-                sql = (migration_dir / migration).read_text(encoding="utf-8")
-                for statement in sql.split(";"):
-                    if statement.strip():
-                        connection.exec_driver_sql(statement)
-
-        monkeypatch.setattr(database.settings, "database_url", url)
-        # Exercise the application's actual schema check and pool lifecycle.
-        database.initialize()
-        assert database._engine is not None
-        assert {
-            "id",
-            "created_at",
-            "project_name",
-            "result_json",
-            "channel",
-            "delivery_status",
-        }.issubset({column["name"] for column in inspect(test_engine).get_columns("estimations")})
-
-        record_id = record_ids[0]
-        payload = '{"verified":true}'
-        database.persist(record_id, "PostgreSQL integration fixture", payload, "message")
-        database.persist(record_id, "PostgreSQL integration fixture", payload, "message")
-
-        # Simultaneous idempotent requests must converge to one immutable row.
-        concurrent_id = record_ids[1]
-        with ThreadPoolExecutor(max_workers=8) as workers:
-            results = list(
-                workers.map(
-                    lambda _index: database.persist(
-                        concurrent_id,
-                        "Concurrent integration fixture",
-                        payload,
-                        "message",
-                    ),
-                    range(8),
-                )
-            )
-        assert len(results) == 8
-
-        database.persist(
-            record_ids[2], "Delivery fixture", payload, "google_chat_workbook", "pending"
-        )
-        database.update_delivery_status(record_ids[2], "completed")
-
-        # Exercise durable clarification authorization, duplicate delivery,
-        # partial answers, and immutable estimate revisions on PostgreSQL.
-        database.persist(record_ids[3], "Clarification fixture", payload, "google_chat_message")
-        question_items = database.create_clarification_session(
-            session_id=clarification_id,
-            estimate_id=record_ids[3],
-            space_name="spaces/integration",
-            thread_name="spaces/integration/threads/one",
-            message_name=f"spaces/integration/messages/{clarification_id}",
-            requester_name="users/integration",
-            requester_email="integration@example.test",
-            source_text="Integration clarification fixture",
-            scope_json='{"fixture":true}',
-            questions=["Which frontend?", "Which hosting provider?"],
-        )
-        assert [question["id"] for question in question_items] == ["q1", "q2"]
-        claim_args = {
-            "session_id": clarification_id,
-            "space_name": "spaces/integration",
-            "message_name": f"spaces/integration/messages/{clarification_id}",
-            "requester_name": "users/integration",
-            "expected_version": 0,
-            "answers": {"q1": "React"},
-            "event_identity": "integration-submission-v0",
-        }
-        with ThreadPoolExecutor(max_workers=8) as workers:
-            claims = list(
-                workers.map(
-                    lambda _index: database.claim_clarification_submission(**claim_args),
-                    range(8),
-                )
-            )
-        assert [status for status, _ in claims].count("claimed") == 1
-        assert all(status in {"claimed", "duplicate"} for status, _ in claims)
-        claim = next(snapshot for status, snapshot in claims if status == "claimed")
-        assert claim["pending_answers_json"] == '{"q1": "React"}'
-        assert (
-            database.claim_clarification_submission(
-                **{
-                    **claim_args,
-                    "space_name": "spaces/unauthorized",
-                    "event_identity": "wrong-space",
-                }
-            )[0]
-            == "unauthorized_or_expired"
-        )
-        database.complete_clarification_submission(
-            session_id=clarification_id,
-            event_hash=claim["pending_event_hash"],
-            estimate_id=record_ids[3],
-            estimate_json=payload,
-            scope_json='{"fixture":true,"revision":1}',
-            question_items=[
-                {**question_items[0], "resolved": True},
-                {**question_items[1], "resolved": False},
-            ],
-            answers={"q1": "React"},
-            effort_changed=False,
-        )
-        database.finish_clarification_delivery(clarification_id, has_questions=True)
-        assert [
-            item["id"]
-            for item in database.load_clarification_session(clarification_id)["pending_questions"]
-        ] == ["q2"]
-        with database._sessions() as session:
-            records = [session.get(database.EstimationRecord, key) for key in record_ids[:3]]
-            assert all(record is not None for record in records), [
-                key for key, record in zip(record_ids, records) if record is None
-            ]
-            assert records[0].delivery_status == "completed"
-            assert records[1].delivery_status == "completed"
-            assert records[2].delivery_status == "completed"
-            assert records[0].result_json == payload
-
-        # A failed transaction must roll back and leave the session factory usable.
-        rollback_id = str(uuid4())
-        with (
-            pytest.raises(RuntimeError, match="rollback probe"),
-            database._sessions.begin() as session,
-        ):
-            session.add(
-                database.EstimationRecord(
-                    id=rollback_id,
-                    project_name="Rollback probe",
-                    result_json=payload,
-                )
-            )
-            raise RuntimeError("rollback probe")
-        with database._sessions() as session:
-            assert session.get(database.EstimationRecord, rollback_id) is None
-
-        with pytest.raises(ValueError, match="Unsupported estimate delivery status"):
-            database.update_delivery_status(record_id, "invalid")
-        recovery_id = str(uuid4())
-        record_ids.append(recovery_id)
-        database.persist(recovery_id, "Recovery probe", payload)
-        database.close_database()
-        assert database._engine is None and database._sessions is None
-        database.initialize()
-        assert database._engine is not None
+        payload = '{"verified": true}'
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: database.persist("pg-1", "P", payload, "api"), range(8)))
+        keys = [f"spaces/s/messages/{uuid4()}" for _ in range(6)]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            statuses = list(pool.map(lambda k: _enqueue(database, k), keys + keys))
+        assert statuses.count("created") == 6 and statuses.count("duplicate") == 6
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            claimed = list(pool.map(lambda _: database.claim_job(120), range(8)))
+        ids = [job["id"] for job in claimed if job]
+        assert len(ids) == len(set(ids)) == 6  # SKIP LOCKED: no job is claimed twice
     finally:
         database.close_database()
-        with test_engine.begin() as connection:
-            connection.execute(
-                database.ChatClarificationSubmission.__table__.delete().where(
-                    database.ChatClarificationSubmission.session_id == clarification_id
-                )
-            )
-            connection.execute(
-                database.ChatEstimateRevision.__table__.delete().where(
-                    database.ChatEstimateRevision.session_id == clarification_id
-                )
-            )
-            connection.execute(
-                database.ChatClarificationSession.__table__.delete().where(
-                    database.ChatClarificationSession.id == clarification_id
-                )
-            )
-            connection.execute(
-                database.EstimationRecord.__table__.delete().where(
-                    database.EstimationRecord.id.in_(record_ids)
-                )
-            )
-        test_engine.dispose()
+        with engine.begin() as connection:
+            connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+        engine.dispose()

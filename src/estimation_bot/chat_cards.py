@@ -1,10 +1,10 @@
-"""Compact, accessible Google Chat Cards v2 for Estimator workflows."""
+"""Google Chat Cards v2: welcome, processing, error and the estimate result."""
 
 import json
 import re
 from html import escape
 
-from .engine import format_hours
+from .standards import SUPPORT_TITLES
 
 CARD_ID = "estimator-status"
 
@@ -67,7 +67,9 @@ def _message(title: str, subtitle: str, sections: list[dict], fallback: str) -> 
 
 
 def _hours(value: float) -> str:
-    return format_hours(value)
+    value = round(float(value), 2)
+    text = f"{value:,.0f}" if value.is_integer() else f"{value:,.2f}".rstrip("0").rstrip(".")
+    return f"{text} hrs"
 
 
 def welcome_card() -> dict:
@@ -80,7 +82,8 @@ def welcome_card() -> dict:
             [
                 _decorated("DESCRIPTION", intro),
                 _paragraph(
-                    "You can also attach an Excel estimate template to receive a completed copy."
+                    "Supported: chat text, PDF, Word, Markdown, CSV, text and Excel files, and "
+                    "Google Docs or Sheets links."
                 ),
             ],
         ),
@@ -88,7 +91,9 @@ def welcome_card() -> dict:
             "What you’ll receive",
             [
                 _paragraph(
-                    "A concise effort summary, technology breakdown, supporting activities, assumptions, and any clarifications needed."
+                    "Total effort with development by technology, supporting effort (setup, "
+                    "database design, deployment, design, project management, QA) and the "
+                    "assumptions made. Attach an Excel estimate sheet to get a completed copy."
                 )
             ],
             collapsible=True,
@@ -105,36 +110,13 @@ def processing_card(request_id: str) -> dict:
         _section(
             "In progress",
             [
-                _decorated("CLOCK", "Analyzing scope and preparing your result."),
+                _decorated("CLOCK", "Reading the requirements and estimating each module."),
                 _paragraph(f"Reference: {reference}"),
             ],
         )
     ]
     return _message(
         title, subtitle, sections, f"Estimator is preparing your result. Reference: {reference}"
-    )
-
-
-def clarification_card(questions: list[str], request_id: str) -> dict:
-    reference = short_reference(request_id)
-    safe_questions = [str(item).strip()[:500] for item in questions[:8] if str(item).strip()]
-    question_widgets = [_paragraph(f"• {item}") for item in safe_questions]
-    if not question_widgets:
-        question_widgets = [
-            _paragraph("Please provide more detail about the project requirements.")
-        ]
-    sections = [
-        _section("What we need to know", question_widgets),
-        _section(
-            "Next step", [_paragraph("Reply with the missing details to continue the estimate.")]
-        ),
-        _section("Reference", [_paragraph(reference)], collapsible=True),
-    ]
-    return _message(
-        "Estimator · Clarification needed",
-        "A few details will improve the estimate",
-        sections,
-        f"Please provide the requested project details to continue the estimate. Reference: {reference}",
     )
 
 
@@ -165,58 +147,33 @@ def estimate_card(
     estimate,
     request_id: str,
     *,
-    workbook: bool = False,
-    workbook_filename: str = "",
     download_url: str = "",
     download_expiry: str = "",
-    clarification_session_id: str = "",
-    clarification_version: int = 0,
-    clarification_questions: list[dict[str, str | bool]] | None = None,
-    notice: str = "",
+    filename: str = "",
 ) -> dict:
-    development_lines = [line for line in estimate.lines if line.category == "development"]
-    technologies: dict[str, float] = {}
-    for line in development_lines:
-        for technology, hours in line.technology_hours.items():
-            technologies[technology] = technologies.get(technology, 0.0) + hours
-
-    stack = sorted(
-        {tech for line in development_lines for tech in line.technology.split(", ") if tech}
-    )
     support_total = sum(estimate.supporting.values())
-    overview = (
-        estimate.overview.strip() or "Scope analyzed against the approved estimation standards."
-    )[:2000]
-    summary_widgets = [
+    summary = [
         _decorated("DESCRIPTION", f"Project · {estimate.project_name}"),
-        _paragraph(overview),
         _decorated(
             "STAR",
             f"Total effort · {_hours(estimate.grand_total_hours)}",
-            bottom_label=f"Development {_hours(estimate.development_hours)}  ·  Supporting {_hours(support_total)}",
+            bottom_label=(
+                f"Development {_hours(estimate.development_hours)}  ·  "
+                f"Supporting {_hours(support_total)}"
+            ),
         ),
     ]
-    if notice:
-        summary_widgets.append(_paragraph(notice))
-    if stack:
-        summary_widgets.append(
-            _decorated("DESCRIPTION", "Technology stack · " + ", ".join(stack[:20]))
+    if estimate.overview:
+        summary.insert(1, _paragraph(estimate.overview[:600]))
+    if estimate.productivity is not None:
+        summary.append(
+            _paragraph(
+                f"AI-assisted productivity ({estimate.productivity.rule_version}) applied once: "
+                f"{_hours(estimate.productivity.reduction_hours)} less than the human estimate "
+                f"of {_hours(estimate.productivity.baseline_development_hours)} for new modules."
+            )
         )
-    if workbook and workbook_filename and not download_url:
-        summary_widgets.append(
-            _decorated("DESCRIPTION", f"Completed workbook attached · {workbook_filename[:160]}")
-        )
-
-    tech_widgets = [
-        _decorated("DESCRIPTION", f"{name} · {_hours(hours)}")
-        for name, hours in sorted(technologies.items(), key=lambda item: item[0].casefold())
-    ] or [_paragraph("No technology-specific development effort was identified.")]
-    support_widgets = [
-        _decorated("CLOCK", f"{name.replace('_', ' ').title()} · {_hours(hours)}")
-        for name, hours in sorted(estimate.supporting.items())
-    ] or [_paragraph("No supporting activities apply.")]
-
-    sections = [_section("Executive summary", summary_widgets)]
+    sections = [_section("Summary", summary)]
     if download_url:
         sections.append(
             _section(
@@ -224,7 +181,7 @@ def estimate_card(
                 [
                     _decorated(
                         "DESCRIPTION",
-                        workbook_filename[:160] or "Completed workbook",
+                        filename[:160] or "Completed sheet",
                         bottom_label=f"Link expires {download_expiry}" if download_expiry else "",
                     ),
                     {
@@ -240,155 +197,31 @@ def estimate_card(
                 ],
             )
         )
-    sections += [
-        _section("Development by technology", tech_widgets, collapsible=True),
-        _section("Supporting effort", support_widgets, collapsible=True),
-    ]
-    question_items = clarification_questions or [
-        {"id": f"q{index + 1}", "text": question}
-        for index, question in enumerate(estimate.questions)
-    ]
-    if question_items:
+    technology = [
+        _decorated("DESCRIPTION", f"{name} · {_hours(hours)}")
+        for name, hours in estimate.development_by_technology.items()
+    ] or [_paragraph("No development effort was identified.")]
+    sections.append(_section("Development by technology", technology))
+    support = [
+        _decorated("CLOCK", f"{SUPPORT_TITLES.get(kind, kind)} · {_hours(hours)}")
+        for kind, hours in estimate.supporting.items()
+    ] or [_paragraph("No supporting effort applies.")]
+    sections.append(_section("Supporting effort", support, collapsible=True))
+    flags = [*estimate.assumptions, *estimate.notes][:10]
+    if flags:
         sections.append(
             _section(
-                "Clarifications",
-                [
-                    _paragraph(f"{_question_number(item['id'], index)}. {item['text']}")
-                    for index, item in enumerate(question_items[:8], start=1)
-                ],
+                "Assumptions and notes",
+                [_paragraph("\n".join(f"• {item}" for item in flags))],
                 collapsible=True,
             )
         )
-        if clarification_session_id and not workbook:
-            sections.append(
-                _section(
-                    "Next step",
-                    [
-                        {
-                            "buttonList": {
-                                "buttons": [
-                                    {
-                                        "text": "Reply to clarifications",
-                                        "onClick": {
-                                            "action": {
-                                                "function": "openClarificationDialog",
-                                                "interaction": "OPEN_DIALOG",
-                                                "parameters": [
-                                                    {
-                                                        "key": "session_id",
-                                                        "value": clarification_session_id,
-                                                    },
-                                                    {
-                                                        "key": "session_version",
-                                                        "value": str(clarification_version),
-                                                    },
-                                                ],
-                                            }
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    ],
-                )
-            )
-
-    label = (
-        "Sheet ready to download · estimate ready"
-        if download_url
-        else "Workbook attached · estimate ready"
-        if workbook
-        else "Estimate ready"
+    sections.append(
+        _section("Reference", [_paragraph(short_reference(request_id))], collapsible=True)
     )
     fallback = (
-        f"{estimate.project_name}: total {_hours(estimate.grand_total_hours)}; "
-        f"development {_hours(estimate.development_hours)}; supporting {_hours(support_total)}."
+        f"{estimate.project_name}: total {_hours(estimate.grand_total_hours)}; development "
+        f"{_hours(estimate.development_hours)}; supporting {_hours(support_total)}."
     )
-    return _message("Estimator · Estimate complete", label, sections, fallback)
-
-
-def clarification_dialog(session: dict, *, error_message: str = "") -> dict:
-    """Build the numbered, partial-answer form for a text-based Chat estimate."""
-    answers = session.get("answers", {})
-    questions = session.get("pending_questions", session.get("questions", []))
-    widgets = []
-    if error_message:
-        widgets.append(_paragraph(error_message))
-    widgets.append(
-        _paragraph("Answer any questions you can. Leave the others blank and reply again later.")
-    )
-    for index, item in enumerate(questions, start=1):
-        question_id = str(item["id"])
-        number = _question_number(question_id, index)
-        widgets.extend(
-            [
-                {"textParagraph": {"text": f"<b>{number}. {_text(item['text'])}</b>"}},
-                {
-                    "textInput": {
-                        "name": f"answer_{question_id}",
-                        "label": f"Answer {number} (optional)",
-                        "type": "MULTIPLE_LINE",
-                        "value": str(answers.get(question_id, "")),
-                    }
-                },
-            ]
-        )
-    widgets.append(
-        {
-            "buttonList": {
-                "buttons": [
-                    {
-                        "text": "Submit answers",
-                        "onClick": {
-                            "action": {
-                                "function": "submitClarificationAnswers",
-                                "parameters": [
-                                    {"key": "session_id", "value": session["id"]},
-                                    {
-                                        "key": "session_version",
-                                        "value": str(session["version"]),
-                                    },
-                                ],
-                            }
-                        },
-                    }
-                ]
-            }
-        }
-    )
-    return {
-        "actionResponse": {
-            "type": "DIALOG",
-            "dialogAction": {
-                "dialog": {
-                    "body": {
-                        "header": {"title": "Reply to clarifications"},
-                        "sections": [_section("Project questions", widgets)],
-                    }
-                }
-            },
-        }
-    }
-
-
-def clarification_notice_dialog(message: str) -> dict:
-    """Return a small private dialog notice without posting another conversation card."""
-    return {
-        "actionResponse": {
-            "type": "DIALOG",
-            "dialogAction": {
-                "dialog": {
-                    "body": {
-                        "header": {"title": "Clarification status"},
-                        "sections": [_section("Estimator", [_paragraph(message)])],
-                    }
-                }
-            },
-        }
-    }
-
-
-def _question_number(question_id: str, fallback: int) -> int:
-    if question_id.startswith("q") and question_id[1:].isdigit():
-        return int(question_id[1:])
-    return fallback
+    subtitle = "Estimate ready · sheet ready to download" if download_url else "Estimate ready"
+    return _message("Estimator · Estimate complete", subtitle, sections, fallback)
