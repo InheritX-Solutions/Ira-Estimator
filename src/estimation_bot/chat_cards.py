@@ -145,7 +145,6 @@ def error_card(message: str, request_id: str) -> dict:
 
 def estimate_card(
     estimate,
-    request_id: str,
     *,
     download_url: str = "",
     download_expiry: str = "",
@@ -216,9 +215,6 @@ def estimate_card(
                 collapsible=True,
             )
         )
-    sections.append(
-        _section("Reference", [_paragraph(short_reference(request_id))], collapsible=True)
-    )
     fallback = (
         f"{estimate.project_name}: total {_hours(estimate.grand_total_hours)}; development "
         f"{_hours(estimate.development_hours)}; supporting {_hours(support_total)}."

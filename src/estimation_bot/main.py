@@ -429,7 +429,6 @@ async def _process(job: dict) -> None:
         estimate, download_url, expires, filename = await _estimate_for(job)
         card = estimate_card(
             estimate,
-            reference,
             download_url=download_url,
             download_expiry=downloads.format_expiry(expires) if expires else "",
             filename=filename,

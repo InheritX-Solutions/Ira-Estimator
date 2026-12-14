@@ -1,5 +1,5 @@
--- Additive migration: durable Chat jobs, daily usage limits, and the owner of
--- each download link (only that person can download after Google sign-in).
+-- Additive migration: durable Chat jobs, daily usage limits, and who asked for
+-- each download link (kept as a record; links themselves need no sign-in).
 -- Rollback: migrations/rollback/005_down.sql
 BEGIN;
 

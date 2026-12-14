@@ -225,10 +225,6 @@ class SheetLayout:
     formula_rows: list[int]
     metadata: list[str]
 
-    @property
-    def single_hours_column(self) -> bool:
-        return len(self.columns) == 1 and self.columns[0].role == "single"
-
 
 def _is_formula(cell) -> bool:
     return cell.data_type == "f" or (isinstance(cell.value, str) and cell.value.startswith("="))
