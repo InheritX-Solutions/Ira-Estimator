@@ -6,14 +6,14 @@
     "_comment": "Classifies a technology (a sheet's hour column, or a stack named in the requirements) as mobile, backend or web. Checked in that order, so 'React Native' is mobile and 'React' is web. Anything else is 'other'.",
     "mobile": ["react native", "reactnative", "flutter", "dart", "ios", "android", "swift", "swiftui", "kotlin", "xamarin", "maui", "ionic", "mobile"],
     "backend": ["node", "nodejs", "node.js", "nest", "nestjs", "express", "python", "django", "flask", "fastapi", "laravel", "php", "java", "spring", ".net", "dotnet", "c#", "golang", "go", "ruby", "rails", "backend", "back end", "back-end", "api", "server"],
-    "web": ["react", "reactjs", "react js", "next", "nextjs", "next.js", "angular", "vue", "nuxt", "svelte", "html", "css", "javascript", "typescript", "frontend", "front end", "front-end", "web", "admin", "wordpress", "shopify"]
+    "web": ["react", "reactjs", "react js", "next", "nextjs", "next.js", "angular", "vue", "nuxt", "svelte", "html", "css", "javascript", "typescript", "frontend", "front end", "front-end", "web", "admin", "wordpress", "shopify", "sanity", "sanity cms", "strapi", "contentful", "webflow", "cms"]
   },
 
   "supporting": {
     "_comment": "Project setup, database design and deployment are estimated for each project from its scope (modules, platforms, integrations, data model), using the human examples in the calibration file as reference. Design, project management and QA are company percentages of the base below, rounded down like the standard template. A sheet's own formulas always take precedence.",
     "estimated": {
       "project_setup": "Repository, framework, environments, CI and shared foundations, once per technology that is developed.",
-      "database_design": "Data model and schema design, normally on the backend technology; scales with the number of entities and integrations.",
+      "database_design": "Data model and schema design, normally on the backend technology; scales with the number of entities and integrations. Use 0 when there is no custom database schema (for example a static site or a headless-CMS-only site).",
       "deployment": "One-time deployment to the live environment for each deployed technology (store release for mobile apps, hosting for web and backend)."
     },
     "percentages": {

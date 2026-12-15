@@ -151,10 +151,10 @@ def _context(project: ProjectInput, calibration_text: str, outline: bool) -> str
     parts += [f'- "{column.label}": {ROLE_LABELS[column.role]}' for column in project.columns]
     if outline:
         parts += ["", "ALL PROJECT MODULES (for scope; estimate only the modules listed below)"]
-        parts += [
-            f"- [{trim(module.section, 40)}] {trim(module.module, 80)}"
-            for module in project.modules
-        ]
+        for module in project.modules:
+            item_names = ", ".join(trim(name, 30) for name, _ in module.items[:4] if name)
+            suffix = f" ({item_names})" if item_names else ""
+            parts.append(f"- [{trim(module.section, 40)}] {trim(module.module, 80)}{suffix}")
     if calibration_text:
         parts += ["", "CALIBRATION (human estimates from past projects)", calibration_text]
     return "\n".join(parts)
@@ -668,14 +668,21 @@ async def estimate_ballpark(
     if need_dev or need_supporting:
         budget = estimate_budget()
         req_text = "\n\n".join(part for part in (layout.requirements_text, message) if part.strip())
-        features, session = await feature_list(
-            req_text, technologies=layout.technologies, budget=budget, refresh=refresh
-        )
+        modules: list[Module] = []
+        session = None
+        if need_dev or len(req_text.split()) >= 4:
+            features, session = await feature_list(
+                req_text, technologies=layout.technologies, budget=budget, refresh=refresh
+            )
+            modules = features.modules
+            assumptions = list(features.assumptions)
+            if features.overview:
+                overview = features.overview
         project = ProjectInput(
             columns=layout.technologies,
-            modules=features.modules,
+            modules=modules,
             supporting_kinds=need_supporting,
-            project_lines=[f"Project: {project_name}", features.overview],
+            project_lines=[f"Project: {project_name}", overview],
             user_message=message,
         )
         estimates = await estimate_project(
@@ -684,12 +691,10 @@ async def estimate_ballpark(
         if session is not None:
             estimates.ai_calls += session.calls
             estimates.cost_usd = round(estimates.cost_usd + session.spent, 6)
-        assumptions = [*features.assumptions, *estimates.assumptions][:8]
-        if features.overview:
-            overview = features.overview
+        assumptions = [*assumptions, *estimates.assumptions][:8]
 
         hours, baseline = _productivity(estimates, roles)
-        for module in features.modules:
+        for module in modules:
             values = {label: value for label, value in hours[module.id].items() if value > 0}
             if not values:
                 continue

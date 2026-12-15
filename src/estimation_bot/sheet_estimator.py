@@ -50,7 +50,7 @@ def supporting_rows_to_estimate(layouts: list[SheetLayout], recalculate: bool) -
     kinds: list[str] = []
     for kind in ESTIMATED_KINDS:
         rows = [layout.support[kind] for layout in layouts if kind in layout.support]
-        if rows and not rows[0].has_formula and (recalculate or not rows[0].existing):
+        if any(not row.has_formula and (recalculate or not row.existing) for row in rows):
             kinds.append(kind)
     return kinds
 

@@ -157,6 +157,7 @@ def fetch_google_link(file_id: str) -> tuple[str, bytes, bool]:
 
 def download_google_file(file_id: str) -> tuple[str, bytes, str]:
     from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaIoBaseDownload
 
     from .chat import service_credentials
@@ -164,7 +165,11 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
     try:
         credentials = service_credentials(["https://www.googleapis.com/auth/drive.readonly"])
         drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
-        metadata = drive.files().get(fileId=file_id, fields="name,mimeType").execute()
+        metadata = (
+            drive.files()
+            .get(fileId=file_id, fields="name,mimeType", supportsAllDrives=True)
+            .execute()
+        )
         mime_type = metadata["mimeType"]
         if mime_type == "application/vnd.google-apps.document":
             request = drive.files().export_media(fileId=file_id, mimeType=DOCX_MIME)
@@ -176,7 +181,7 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
             )
             mime_type = XLSX_MIME
         else:
-            request = drive.files().get_media(fileId=file_id)
+            request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
         output = io.BytesIO()
         downloader = MediaIoBaseDownload(output, request)
         from .config import settings
@@ -190,6 +195,16 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
         return metadata["name"], output.getvalue(), mime_type
     except (OSError, ValueError):
         raise
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if status in {403, 404}:
+            raise ValueError(
+                "Could not access the linked Google Doc or Sheet. "
+                "Make sure it is shared with the Estimator service account."
+            ) from exc
+        from .chat import GoogleChatError
+
+        raise GoogleChatError("Google Drive could not download the linked file.") from exc
     except Exception as exc:
         from .chat import GoogleChatError
 

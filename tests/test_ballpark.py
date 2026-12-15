@@ -2,7 +2,6 @@
 
 import asyncio
 from io import BytesIO
-from pathlib import Path
 
 import pytest
 from conftest import constant_answer
@@ -15,7 +14,21 @@ from estimation_bot import downloads, engine, main
 from estimation_bot.ballpark_estimator import format_range, to_range
 from estimation_bot.ballpark_layout import BallparkLayoutError, parse_ballpark
 
-SAMPLE_DOCX = Path(__file__).resolve().parents[1] / "Test_sheets" / "Copy of e3193 __ Planetwise website.docx"
+
+def _build_sample_prefilled_docx() -> bytes:
+    return _build_ballpark_docx(
+        dev_react="120-130 hrs",
+        dev_sanity="80-90 hrs",
+        setup_react="8 hrs",
+        setup_sanity="5 hrs",
+        deploy_react="8 hrs",
+        deploy_sanity="6 hrs",
+        design="23-25 hrs",
+        db="",
+        pm="23-25 hrs",
+        qa="34-37 hrs",
+        total="307-334 hrs",
+    )
 
 
 def _build_ballpark_docx(
@@ -76,7 +89,7 @@ def _build_ballpark_docx(
 
 
 def test_parse_sample_ballpark_docx():
-    source = SAMPLE_DOCX.read_bytes()
+    source = _build_sample_prefilled_docx()
     layout = parse_ballpark(source)
     assert [c.label for c in layout.technologies] == ["React JS", "Sanity CMS"]
     sections = [s.section for s in layout.slots]
@@ -185,7 +198,7 @@ def test_ballpark_skips_prefilled_hours_unless_recalculate(fake_ai):
     assert outcome.workbook is not None
 
     # Sample doc (only Database Design is blank) preserves all pre-filled slots
-    sample = SAMPLE_DOCX.read_bytes()
+    sample = _build_sample_prefilled_docx()
     fake_ai.estimate = constant_answer(10, supporting=0)
     outcome_sample = asyncio.run(
         engine.estimate_input("", ("Sample.docx", sample), recalculate=False)
@@ -303,3 +316,81 @@ def test_ballpark_total_hours_and_nested_database_design(fake_ai):
     assert "Database Design:" in texts
     assert "Python: 6 hrs" in texts
     assert any(t.startswith("Total Hours:") and "hrs" in t for t in texts)
+
+
+def test_cms_roles_outline_multisheet_and_sparse_ballpark(fake_ai):
+    from estimation_bot.models import Column, Module
+    from estimation_bot.sheet_estimator import supporting_rows_to_estimate
+    from estimation_bot.sheet_layout import SupportRow
+    from estimation_bot.standards import column_role, standards_identity
+
+    assert column_role("Sanity CMS") == "web"
+    assert column_role("Strapi") == "web"
+    assert standards_identity().startswith("2.0.0+")
+
+    # Cross-batch outline includes sub-item names
+    project = engine.ProjectInput(
+        columns=[Column("Python", "backend")],
+        modules=[Module("M1", "Auth", "Login", "", [("Email", ""), ("OTP", "")])],
+        supporting_kinds=[],
+    )
+    ctx = engine._context(project, "", outline=True)
+    assert "(Email, OTP)" in ctx
+
+    # Multi-sheet supporting_rows_to_estimate checks all sheets, not just sheet 0
+    from types import SimpleNamespace
+
+    s0 = SimpleNamespace(
+        support={
+            "project_setup": SupportRow(
+                "project_setup", 10, "Project Setup", False, existing={2: 8.0}
+            )
+        }
+    )
+    s1 = SimpleNamespace(
+        support={"project_setup": SupportRow("project_setup", 10, "Project Setup", False)}
+    )
+    assert "project_setup" in supporting_rows_to_estimate([s0, s1], recalculate=False)
+
+    # Pre-filled dev + sparse requirements (<4 words) still estimates empty supporting slots
+    fake_ai.estimate = constant_answer(0, supporting=6)
+    doc = Document()
+    doc.add_paragraph("CRM")
+    doc.add_paragraph("Efforts")
+    doc.add_heading("Development:", level=2)
+    doc.add_paragraph("Python: 40-50 hrs")
+    doc.add_heading("Project Setup:", level=2)
+    doc.add_paragraph("Python:")
+    doc.add_paragraph("Total Hours:")
+    buf = BytesIO()
+    doc.save(buf)
+    outcome = asyncio.run(engine.estimate_input("", ("Sparse.docx", buf.getvalue())))
+    assert outcome.workbook is not None
+    filled = Document(BytesIO(outcome.workbook))
+    assert any("Python: 6 hrs" in p.text for p in filled.paragraphs)
+
+
+def test_download_google_file_handles_drive_404_and_all_drives(monkeypatch):
+    from types import SimpleNamespace
+
+    from googleapiclient.errors import HttpError
+
+    from estimation_bot import chat, documents
+
+    calls = []
+
+    class FakeFiles:
+        def get(self, **kwargs):
+            calls.append(kwargs)
+            resp = SimpleNamespace(status=404, reason="Not Found")
+            raise HttpError(resp, b"File not found")
+
+    monkeypatch.setattr(chat, "service_credentials", lambda scopes: object())
+    monkeypatch.setattr(
+        "googleapiclient.discovery.build",
+        lambda *a, **kw: SimpleNamespace(files=lambda: FakeFiles()),
+    )
+
+    with pytest.raises(ValueError, match="shared with the Estimator service account"):
+        documents.download_google_file("missing-doc-id")
+    assert calls[0]["supportsAllDrives"] is True

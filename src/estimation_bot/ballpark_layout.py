@@ -1,4 +1,4 @@
-what"""Deterministic detection and parsing of Ballpark Estimation Word (.docx) documents."""
+"""Deterministic detection and parsing of Ballpark Estimation Word (.docx) documents."""
 
 from __future__ import annotations
 
