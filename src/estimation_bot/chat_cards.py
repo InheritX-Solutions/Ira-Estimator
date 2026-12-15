@@ -4,6 +4,7 @@ import json
 import re
 from html import escape
 
+from .ballpark_estimator import format_range
 from .standards import SUPPORT_TITLES
 
 CARD_ID = "estimator-status"
@@ -70,6 +71,12 @@ def _hours(value: float) -> str:
     value = round(float(value), 2)
     text = f"{value:,.0f}" if value.is_integer() else f"{value:,.2f}".rstrip("0").rstrip(".")
     return f"{text} hrs"
+
+
+def _display_hours(value: float, rng: tuple[int, int] | None = None) -> str:
+    if rng is not None:
+        return format_range(*rng) or "0 hrs"
+    return _hours(value)
 
 
 def welcome_card() -> dict:
@@ -151,15 +158,16 @@ def estimate_card(
     filename: str = "",
 ) -> dict:
     support_total = sum(estimate.supporting.values())
+    ranges = getattr(estimate, "ranges", None)
+    total_text = _display_hours(estimate.grand_total_hours, ranges.grand_total if ranges else None)
+    dev_text = _display_hours(estimate.development_hours, ranges.development_total if ranges else None)
+    supp_text = _display_hours(support_total, ranges.supporting_total if ranges else None)
     summary = [
         _decorated("DESCRIPTION", f"Project · {estimate.project_name}"),
         _decorated(
             "STAR",
-            f"Total effort · {_hours(estimate.grand_total_hours)}",
-            bottom_label=(
-                f"Development {_hours(estimate.development_hours)}  ·  "
-                f"Supporting {_hours(support_total)}"
-            ),
+            f"Total effort · {total_text}",
+            bottom_label=f"Development {dev_text}  ·  Supporting {supp_text}",
         ),
     ]
     if estimate.overview:
@@ -174,20 +182,23 @@ def estimate_card(
         )
     sections = [_section("Summary", summary)]
     if download_url:
+        is_doc = filename.lower().endswith(".docx")
+        section_title = "Completed document" if is_doc else "Completed sheet"
+        button_text = "Download completed document" if is_doc else "Download completed sheet"
         sections.append(
             _section(
-                "Completed sheet",
+                section_title,
                 [
                     _decorated(
                         "DESCRIPTION",
-                        filename[:160] or "Completed sheet",
+                        filename[:160] or section_title,
                         bottom_label=f"Link expires {download_expiry}" if download_expiry else "",
                     ),
                     {
                         "buttonList": {
                             "buttons": [
                                 {
-                                    "text": "Download completed sheet",
+                                    "text": button_text,
                                     "onClick": {"openLink": {"url": download_url}},
                                 }
                             ]
@@ -197,12 +208,18 @@ def estimate_card(
             )
         )
     technology = [
-        _decorated("DESCRIPTION", f"{name} · {_hours(hours)}")
+        _decorated(
+            "DESCRIPTION",
+            f"{name} · {_display_hours(hours, ranges.development_by_technology.get(name) if ranges else None)}",
+        )
         for name, hours in estimate.development_by_technology.items()
     ] or [_paragraph("No development effort was identified.")]
     sections.append(_section("Development by technology", technology))
     support = [
-        _decorated("CLOCK", f"{SUPPORT_TITLES.get(kind, kind)} · {_hours(hours)}")
+        _decorated(
+            "CLOCK",
+            f"{SUPPORT_TITLES.get(kind, kind)} · {_display_hours(hours, ranges.supporting.get(kind) if ranges else None)}",
+        )
         for kind, hours in estimate.supporting.items()
     ] or [_paragraph("No supporting effort applies.")]
     sections.append(_section("Supporting effort", support, collapsible=True))
@@ -216,8 +233,10 @@ def estimate_card(
             )
         )
     fallback = (
-        f"{estimate.project_name}: total {_hours(estimate.grand_total_hours)}; development "
-        f"{_hours(estimate.development_hours)}; supporting {_hours(support_total)}."
+        f"{estimate.project_name}: total {total_text}; development "
+        f"{dev_text}; supporting {supp_text}."
     )
-    subtitle = "Estimate ready · sheet ready to download" if download_url else "Estimate ready"
+    is_doc = filename.lower().endswith(".docx")
+    ready_label = "document" if is_doc else "sheet"
+    subtitle = f"Estimate ready · {ready_label} ready to download" if download_url else "Estimate ready"
     return _message("Estimator · Estimate complete", subtitle, sections, fallback)

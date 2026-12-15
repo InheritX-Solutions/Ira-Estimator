@@ -38,9 +38,17 @@ def unavailable_reason() -> str:
     return "set PUBLIC_BASE_URL" if not settings.public_base_url else "configure the database"
 
 
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def media_type(filename: str) -> str:
+    return DOCX_MIME if filename.lower().endswith(".docx") else XLSX_MIME
+
+
 def safe_filename(filename: str) -> str:
     name = re.sub(r"[\x00-\x1f\x7f/\\]+", " ", filename).strip().strip(".") or "estimate"
-    if not name.lower().endswith(".xlsx"):
+    if not name.lower().endswith((".xlsx", ".docx")):
         name += ".xlsx"
     return name[-200:]
 

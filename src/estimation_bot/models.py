@@ -73,16 +73,27 @@ class Productivity(BaseModel):
     reduction_hours: float
 
 
+class EffortRanges(BaseModel):
+    """Display ranges (low, high) for Ballpark documents, matching the filled document."""
+
+    grand_total: tuple[int, int]
+    development_total: tuple[int, int]
+    supporting_total: tuple[int, int]
+    development_by_technology: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    supporting: dict[str, tuple[int, int]] = Field(default_factory=dict)
+
+
 class Estimate(BaseModel):
     project_name: str
     overview: str = ""
-    source: str  # "requirements" or "sheet"
+    source: str  # "requirements", "sheet", or "ballpark"
     technologies: dict[str, str]  # technology -> role
     lines: list[EstimateLine]
     development_by_technology: dict[str, float]
     development_hours: float
     supporting: dict[str, float]
     grand_total_hours: float
+    ranges: EffortRanges | None = None
     assumptions: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     productivity: Productivity | None = None

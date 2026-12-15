@@ -132,6 +132,7 @@ async def extract(filename: str, data: bytes) -> str:
 GOOGLE_LINK = re.compile(r"https?://docs\.google\.com/(?:document|spreadsheets)/d/([\w-]+)[^\s<>]*")
 MAX_GOOGLE_LINKS = 3
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
 def google_links(text: str) -> list[tuple[str, str]]:
@@ -143,10 +144,12 @@ def google_links(text: str) -> list[tuple[str, str]]:
 
 
 def fetch_google_link(file_id: str) -> tuple[str, bytes, bool]:
-    """Download a linked Google Doc (as text) or Sheet (as .xlsx): (name, data, is_sheet)."""
+    """Download a linked Google Doc (as .docx) or Sheet (as .xlsx): (name, data, is_sheet)."""
     name, content, mime_type = download_google_file(file_id)
     if mime_type == "text/plain":
         return name, content, False
+    if mime_type == DOCX_MIME:
+        return (name if name.lower().endswith(".docx") else name + ".docx"), content, False
     if mime_type == XLSX_MIME:
         return (name if name.lower().endswith(".xlsx") else name + ".xlsx"), content, True
     raise ValueError("Links must point to a Google Doc or Google Sheet.")
@@ -164,8 +167,8 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
         metadata = drive.files().get(fileId=file_id, fields="name,mimeType").execute()
         mime_type = metadata["mimeType"]
         if mime_type == "application/vnd.google-apps.document":
-            request = drive.files().export_media(fileId=file_id, mimeType="text/plain")
-            mime_type = "text/plain"
+            request = drive.files().export_media(fileId=file_id, mimeType=DOCX_MIME)
+            mime_type = DOCX_MIME
         elif mime_type == "application/vnd.google-apps.spreadsheet":
             request = drive.files().export_media(
                 fileId=file_id,

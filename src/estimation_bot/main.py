@@ -209,7 +209,7 @@ async def estimate_upload(
     if Path(filename).suffix.lower() not in SUPPORTED_FILES:
         raise HTTPException(415, "Unsupported file type.")
     try:
-        if filename.lower().endswith(".xlsx"):
+        if filename.lower().endswith((".xlsx", ".docx")):
             outcome = await estimate_input(
                 "", (filename, content), recalculate=recalculate, refresh=refresh
             )
@@ -224,7 +224,7 @@ async def estimate_upload(
         return {"estimate_id": estimate_id, "estimate": estimate}
     return Response(
         outcome.workbook,
-        media_type=XLSX,
+        media_type=downloads.media_type(outcome.filename),
         headers={
             "Content-Disposition": downloads.content_disposition(outcome.filename),
             "X-Estimate-Id": estimate_id,
@@ -273,7 +273,7 @@ async def download_workbook(token: str):
         return _not_found()
     return Response(
         content,
-        media_type=XLSX,
+        media_type=downloads.media_type(found["filename"]),
         headers={
             "Content-Disposition": downloads.content_disposition(found["filename"]),
             "Cache-Control": "no-store, private",
@@ -470,11 +470,22 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
             return estimate, *link
     text, workbook = await _chat_inputs(job["payload"])
     if workbook is not None and not downloads.links_available():
-        raise InputError(
-            "Completed sheets cannot be delivered yet: "
-            + downloads.unavailable_reason()
-            + ". No AI estimate was started."
-        )
+        needs_link = not workbook[0].lower().endswith(".docx")
+        if not needs_link:
+            from .ballpark_layout import BallparkLayoutError, parse_ballpark
+
+            try:
+                await asyncio.to_thread(parse_ballpark, workbook[1])
+                needs_link = True
+            except BallparkLayoutError:
+                needs_link = False
+        if needs_link:
+            kind = "documents" if workbook[0].lower().endswith(".docx") else "sheets"
+            raise InputError(
+                f"Completed {kind} cannot be delivered yet: "
+                + downloads.unavailable_reason()
+                + ". No AI estimate was started."
+            )
     if not text and workbook is None:
         raise InputError("Describe the project, or attach requirements or an estimate sheet.")
     outcome: Outcome = await estimate_input(
@@ -486,13 +497,20 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
         url, expires, row = downloads.new_download(
             outcome.filename, outcome.workbook, job["requester_email"]
         )
+    channel_source = (
+        "google_chat_doc"
+        if outcome.workbook is not None and outcome.filename.lower().endswith(".docx")
+        else "google_chat_sheet"
+        if outcome.workbook is not None
+        else "google_chat"
+    )
     await asyncio.to_thread(
         database.save_job_result,
         job["id"],
         estimate_id,
         outcome.estimate.project_name,
         outcome.estimate.model_dump_json(),
-        "google_chat_sheet" if outcome.workbook is not None else "google_chat",
+        channel_source,
         row,
     )
     job["estimate_id"] = estimate_id
@@ -520,7 +538,11 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
             name, data, is_sheet = await asyncio.to_thread(
                 fetch_google_link, drive_ref["driveFileId"]
             )
-            name = name if is_sheet or name.endswith(".txt") else name + ".txt"
+            name = (
+                name
+                if is_sheet or name.lower().endswith((".docx", ".txt"))
+                else name + ".txt"
+            )
         else:
             raise InputError(f"Could not read the attached file '{name}'.")
         if len(data) > limit:
@@ -530,17 +552,26 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         for url, file_id in google_links(text):
             name, data, is_sheet = await asyncio.to_thread(fetch_google_link, file_id)
             text = text.replace(url, f"[Linked document: {name}]")
-            files.append((name if is_sheet else name + ".txt", data))
+            kept_name = (
+                name
+                if is_sheet or name.lower().endswith((".docx", ".txt"))
+                else name + ".txt"
+            )
+            files.append((kept_name, data))
     except ValueError as exc:
         raise InputError(str(exc)) from exc
     workbooks = [item for item in files if item[0].lower().endswith(".xlsx")]
     if len(workbooks) > 1:
         raise InputError("Send one Excel estimate sheet per request.")
+    docx_files = [item for item in files if item[0].lower().endswith(".docx")]
+    primary = workbooks[0] if workbooks else (docx_files[0] if docx_files else None)
     parts = [text]
     for name, data in files:
+        if primary is not None and (name, data) == primary:
+            continue
         if not name.lower().endswith(".xlsx"):
             try:
                 parts.append(f"[{name}]\n{await extract(name, data)}")
             except ValueError as exc:
                 raise InputError(f"'{name}' could not be read: {exc}") from exc
-    return "\n\n".join(part for part in parts if part), (workbooks[0] if workbooks else None)
+    return "\n\n".join(part for part in parts if part), primary

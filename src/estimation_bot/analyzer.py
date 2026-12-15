@@ -553,7 +553,11 @@ def _modules(entries: list) -> list[Module]:
 
 
 async def feature_list(
-    text: str, *, budget: AICostBudget | None = None, refresh: bool = False
+    text: str,
+    *,
+    technologies: list[Column] | None = None,
+    budget: AICostBudget | None = None,
+    refresh: bool = False,
 ) -> tuple[FeatureList, ProviderSession | None]:
     text = normalize(text)
     if len(re.findall(r"\w+", text)) < MIN_WORDS:
@@ -566,8 +570,11 @@ async def feature_list(
             f"The requirements exceed AI_MAX_INPUT_CHARS ({settings.ai_max_input_chars}); "
             "no AI request was made. Split them into smaller documents."
         )
+    tech_names = [column.label for column in technologies] if technologies else []
     identity = hashlib.sha256(
-        json.dumps([text, FEATURE_PROMPT, settings.ai_model, settings.ai_temperature]).encode()
+        json.dumps(
+            [text, tech_names, FEATURE_PROMPT, settings.ai_model, settings.ai_temperature]
+        ).encode()
     ).hexdigest()
     now = time.monotonic()
     cached = _cache.get(identity)
@@ -576,13 +583,17 @@ async def feature_list(
         return cached[1], None
     require_ai_configuration()
     session = ProviderSession(budget)
+    prompt_text = text
+    if technologies:
+        tech_list = ", ".join(column.label for column in technologies)
+        prompt_text = f"SPECIFIED TECHNOLOGIES (use only these technologies): {tech_list}\n\n{text}"
     data = await session.request_json(
-        text,
+        prompt_text,
         system_prompt=FEATURE_PROMPT,
         schema=FEATURE_SCHEMA,
         max_tokens=min(output_token_cap(), 3000 + len(text) // 3),
     )
-    columns = _columns(data.get("technologies") or [])
+    columns = list(technologies) if technologies else _columns(data.get("technologies") or [])
     modules = _modules(data.get("modules") or [])
     if not modules:
         raise InsufficientRequirements(

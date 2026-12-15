@@ -37,10 +37,13 @@ from .analyzer import (
     output_token_cap,
     require_ai_configuration,
 )
+from .ballpark_estimator import BallparkFillPlan, fill_ballpark, to_range
+from .ballpark_layout import BallparkLayoutError, parse_ballpark
 from .config import settings
 from .documents import validate_office_archive
 from .models import (
     Column,
+    EffortRanges,
     Estimate,
     EstimateLine,
     Module,
@@ -61,6 +64,9 @@ from .standards import (
     percentage_hours,
     standards,
     standards_identity,
+)
+from .standards import (
+    key as standard_key,
 )
 
 log = logging.getLogger(__name__)
@@ -430,6 +436,7 @@ def _estimate(
     notes: list[str],
     estimates: AIEstimates,
     started: float,
+    ranges: EffortRanges | None = None,
 ) -> Estimate:
     return Estimate(
         project_name=project_name,
@@ -441,6 +448,7 @@ def _estimate(
         development_hours=whole(sum(development.values())),
         supporting={kind: whole(value) for kind, value in supporting.items() if value},
         grand_total_hours=whole(grand_total),
+        ranges=ranges,
         assumptions=assumptions,
         notes=notes,
         productivity=_productivity_summary(lines),
@@ -618,6 +626,201 @@ async def estimate_sheet(
     )
 
 
+# --------------------------------------------------------------------------- ballpark docs
+
+
+def _midpoint(rng: tuple[int, int]) -> float:
+    return (rng[0] + rng[1]) / 2.0
+
+
+async def estimate_ballpark(
+    source: bytes,
+    *,
+    filename: str = "",
+    message: str = "",
+    recalculate: bool = False,
+    refresh: bool = False,
+    calibration: dict | None = None,
+) -> Outcome:
+    """Estimate and fill one Ballpark Estimation Word (.docx) document."""
+    started = time.monotonic()
+    layout = await asyncio.to_thread(parse_ballpark, source)
+    need_dev = recalculate or any(
+        slot.section == "development" and slot.existing_range is None for slot in layout.slots
+    )
+    need_supporting = [
+        kind
+        for kind in ESTIMATED_KINDS
+        if any(
+            slot.section == kind and (recalculate or slot.existing_range is None)
+            for slot in layout.slots
+        )
+    ]
+
+    estimates = AIEstimates()
+    lines: list[EstimateLine] = []
+    project_name = layout.project_name or trim(Path(filename).stem, 120) or "Project estimate"
+    overview = "Hours estimated from project requirements and filled into the Ballpark document."
+    assumptions: list[str] = []
+    roles = {column.label: column.role for column in layout.technologies}
+    dev_by_tech: dict[str, float] = {column.label: 0.0 for column in layout.technologies}
+
+    if need_dev or need_supporting:
+        budget = estimate_budget()
+        req_text = "\n\n".join(part for part in (layout.requirements_text, message) if part.strip())
+        features, session = await feature_list(
+            req_text, technologies=layout.technologies, budget=budget, refresh=refresh
+        )
+        project = ProjectInput(
+            columns=layout.technologies,
+            modules=features.modules,
+            supporting_kinds=need_supporting,
+            project_lines=[f"Project: {project_name}", features.overview],
+            user_message=message,
+        )
+        estimates = await estimate_project(
+            project, refresh=refresh, calibration=calibration, budget=budget
+        )
+        if session is not None:
+            estimates.ai_calls += session.calls
+            estimates.cost_usd = round(estimates.cost_usd + session.spent, 6)
+        assumptions = [*features.assumptions, *estimates.assumptions][:8]
+        if features.overview:
+            overview = features.overview
+
+        hours, baseline = _productivity(estimates, roles)
+        for module in features.modules:
+            values = {label: value for label, value in hours[module.id].items() if value > 0}
+            if not values:
+                continue
+            for label, value in values.items():
+                dev_by_tech[label] = dev_by_tech.get(label, 0.0) + value
+            lines.append(
+                EstimateLine(
+                    id=module.id,
+                    section=module.section,
+                    module=module.module,
+                    hours=values,
+                    total=sum(values.values()),
+                    reason=estimates.reasons.get(module.id, ""),
+                    work_type=estimates.work_types.get(module.id, ""),
+                    baseline_hours={
+                        k: v for k, v in baseline.get(module.id, {}).items() if k in values
+                    },
+                )
+            )
+
+    tech_dev_by_key = {standard_key(k): v for k, v in dev_by_tech.items()}
+    ranges: dict[int, tuple[int, int]] = {}
+    dev_min, dev_max = 0, 0
+    supp_min: dict[str, int] = {kind: 0 for kind in ESTIMATED_KINDS}
+    supp_max: dict[str, int] = {kind: 0 for kind in ESTIMATED_KINDS}
+    final_dev: dict[str, float] = {}
+    final_supporting: dict[str, float] = {}
+    dev_tech_ranges: dict[str, tuple[int, int]] = {}
+    supp_ranges: dict[str, tuple[int, int]] = {}
+
+    for slot in layout.slots:
+        if slot.section not in {"development", *ESTIMATED_KINDS}:
+            continue
+        if not recalculate and slot.existing_range is not None:
+            rng = slot.existing_range
+        elif slot.section == "development":
+            rng = to_range(tech_dev_by_key.get(standard_key(slot.label), 0.0))
+        elif slot.section == "database_design" and standard_key(slot.label) in {
+            "databasedesign",
+            "dbdesign",
+        }:
+            rng = to_range(float(sum(estimates.supporting.get("database_design", {}).values())))
+        else:
+            supp_map = {
+                standard_key(k): float(v)
+                for k, v in estimates.supporting.get(slot.section, {}).items()
+            }
+            rng = to_range(supp_map.get(standard_key(slot.label), 0.0))
+
+        ranges[slot.paragraph_index] = rng
+        if slot.section == "development":
+            dev_min += rng[0]
+            dev_max += rng[1]
+            if _midpoint(rng) > 0:
+                final_dev[slot.label] = final_dev.get(slot.label, 0.0) + _midpoint(rng)
+                prev = dev_tech_ranges.get(slot.label, (0, 0))
+                dev_tech_ranges[slot.label] = (prev[0] + rng[0], prev[1] + rng[1])
+        else:
+            supp_min[slot.section] += rng[0]
+            supp_max[slot.section] += rng[1]
+            if _midpoint(rng) > 0:
+                final_supporting[slot.section] = (
+                    final_supporting.get(slot.section, 0.0) + _midpoint(rng)
+                )
+                prev = supp_ranges.get(slot.section, (0, 0))
+                supp_ranges[slot.section] = (prev[0] + rng[0], prev[1] + rng[1])
+
+    min_base = percentage_base(float(dev_min), {k: float(supp_min[k]) for k in ESTIMATED_KINDS})
+    max_base = percentage_base(float(dev_max), {k: float(supp_max[k]) for k in ESTIMATED_KINDS})
+
+    for slot in layout.slots:
+        if slot.section not in PERCENT_KINDS:
+            continue
+        if not recalculate and slot.existing_range is not None:
+            rng = slot.existing_range
+        else:
+            low = int(percentage_hours(slot.section, min_base))
+            high = max(low, int(percentage_hours(slot.section, max_base)))
+            rng = (low, high)
+        ranges[slot.paragraph_index] = rng
+        if _midpoint(rng) > 0:
+            final_supporting[slot.section] = (
+                final_supporting.get(slot.section, 0.0) + _midpoint(rng)
+            )
+            prev = supp_ranges.get(slot.section, (0, 0))
+            supp_ranges[slot.section] = (prev[0] + rng[0], prev[1] + rng[1])
+
+    total_low = sum(rng[0] for rng in ranges.values())
+    total_high = sum(rng[1] for rng in ranges.values())
+    for slot in layout.slots:
+        if slot.section == "total":
+            ranges[slot.paragraph_index] = (total_low, total_high)
+
+    filled_bytes = await asyncio.to_thread(
+        fill_ballpark,
+        source,
+        layout,
+        BallparkFillPlan(ranges=ranges, recalculate=recalculate),
+    )
+    grand_total = _midpoint((total_low, total_high))
+    effort_ranges = EffortRanges(
+        grand_total=(total_low, total_high),
+        development_total=(dev_min, dev_max),
+        supporting_total=(total_low - dev_min, total_high - dev_max),
+        development_by_technology=dev_tech_ranges,
+        supporting=supp_ranges,
+    )
+    estimate = _estimate(
+        project_name=project_name,
+        overview=overview,
+        source="ballpark",
+        columns=[c for c in layout.technologies if c.label in final_dev] or layout.technologies,
+        lines=lines,
+        development=final_dev,
+        supporting=final_supporting,
+        grand_total=grand_total,
+        assumptions=assumptions,
+        notes=[],
+        estimates=estimates,
+        started=started,
+        ranges=effort_ranges,
+    )
+    return Outcome(
+        estimate=estimate,
+        workbook=filled_bytes,
+        filename=f"{Path(filename).stem or 'estimate'}-completed.docx",
+        verified=True,
+        cache=estimates.cache,
+    )
+
+
 async def estimate_input(
     text: str,
     workbook: tuple[str, bytes] | None = None,
@@ -625,18 +828,38 @@ async def estimate_input(
     recalculate: bool = False,
     refresh: bool = False,
 ) -> Outcome:
-    """Route any request: estimate templates are filled, everything else is requirements."""
+    """Route any request: estimate templates and ballpark docs are filled, everything else is text."""
     if workbook is not None:
         filename, source = workbook
-        try:
-            return await estimate_sheet(
-                source, filename=filename, message=text, recalculate=recalculate, refresh=refresh
-            )
-        except WorkbookLayoutError:
-            from .documents import extract
+        if filename.lower().endswith(".docx"):
+            try:
+                return await estimate_ballpark(
+                    source,
+                    filename=filename,
+                    message=text,
+                    recalculate=recalculate,
+                    refresh=refresh,
+                )
+            except BallparkLayoutError:
+                from .documents import extract
 
-            # Not an estimate template (for example a requirements list): read it as text.
-            text = "\n\n".join(
-                part for part in (text, f"[{filename}]\n" + await extract(filename, source)) if part
-            )
+                text = "\n\n".join(
+                    part for part in (text, f"[{filename}]\n" + await extract(filename, source)) if part
+                )
+        else:
+            try:
+                return await estimate_sheet(
+                    source,
+                    filename=filename,
+                    message=text,
+                    recalculate=recalculate,
+                    refresh=refresh,
+                )
+            except WorkbookLayoutError:
+                from .documents import extract
+
+                # Not an estimate template (for example a requirements list): read it as text.
+                text = "\n\n".join(
+                    part for part in (text, f"[{filename}]\n" + await extract(filename, source)) if part
+                )
     return await estimate_requirements(text, refresh=refresh)
