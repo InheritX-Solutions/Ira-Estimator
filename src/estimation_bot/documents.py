@@ -129,20 +129,35 @@ async def extract(filename: str, data: bytes) -> str:
     return await asyncio.to_thread(_extract_sync, filename, data)
 
 
-def extract_google_link(url: str) -> str:
-    match = re.search(r"/d/([\w-]+)", url)
-    if not match or "docs.google.com" not in url:
-        raise ValueError("Expected a Google Docs or Sheets URL")
-    _, content, mime_type = download_google_file(match.group(1))
+GOOGLE_LINK = re.compile(r"https?://docs\.google\.com/(?:document|spreadsheets)/d/([\w-]+)[^\s<>]*")
+MAX_GOOGLE_LINKS = 3
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def google_links(text: str) -> list[tuple[str, str]]:
+    """(url, file id) for each Google Docs / Sheets link in the text."""
+    links = [(match.group(0), match.group(1)) for match in GOOGLE_LINK.finditer(text)]
+    if len(links) > MAX_GOOGLE_LINKS:
+        raise ValueError(f"Share at most {MAX_GOOGLE_LINKS} Google document links per request.")
+    return links
+
+
+def fetch_google_link(file_id: str) -> tuple[str, bytes, bool]:
+    """Download a linked Google Doc (as .docx) or Sheet (as .xlsx): (name, data, is_sheet)."""
+    name, content, mime_type = download_google_file(file_id)
     if mime_type == "text/plain":
-        return content.decode("utf-8", errors="replace")
-    if mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-        return _extract_xlsx(content)
-    raise ValueError("Link must point to a Google Doc or Google Sheet")
+        return name, content, False
+    if mime_type == DOCX_MIME:
+        return (name if name.lower().endswith(".docx") else name + ".docx"), content, False
+    if mime_type == XLSX_MIME:
+        return (name if name.lower().endswith(".xlsx") else name + ".xlsx"), content, True
+    raise ValueError("Links must point to a Google Doc or Google Sheet.")
 
 
 def download_google_file(file_id: str) -> tuple[str, bytes, str]:
     from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaIoBaseDownload
 
     from .chat import service_credentials
@@ -150,19 +165,23 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
     try:
         credentials = service_credentials(["https://www.googleapis.com/auth/drive.readonly"])
         drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
-        metadata = drive.files().get(fileId=file_id, fields="name,mimeType").execute()
+        metadata = (
+            drive.files()
+            .get(fileId=file_id, fields="name,mimeType", supportsAllDrives=True)
+            .execute()
+        )
         mime_type = metadata["mimeType"]
         if mime_type == "application/vnd.google-apps.document":
-            request = drive.files().export_media(fileId=file_id, mimeType="text/plain")
-            mime_type = "text/plain"
+            request = drive.files().export_media(fileId=file_id, mimeType=DOCX_MIME)
+            mime_type = DOCX_MIME
         elif mime_type == "application/vnd.google-apps.spreadsheet":
             request = drive.files().export_media(
                 fileId=file_id,
-                mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mimeType=XLSX_MIME,
             )
-            mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime_type = XLSX_MIME
         else:
-            request = drive.files().get_media(fileId=file_id)
+            request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
         output = io.BytesIO()
         downloader = MediaIoBaseDownload(output, request)
         from .config import settings
@@ -176,6 +195,16 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
         return metadata["name"], output.getvalue(), mime_type
     except (OSError, ValueError):
         raise
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if status in {403, 404}:
+            raise ValueError(
+                "Could not access the linked Google Doc or Sheet. "
+                "Make sure it is shared with the Estimator service account."
+            ) from exc
+        from .chat import GoogleChatError
+
+        raise GoogleChatError("Google Drive could not download the linked file.") from exc
     except Exception as exc:
         from .chat import GoogleChatError
 

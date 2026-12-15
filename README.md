@@ -1,73 +1,151 @@
-# Project Estimation Bot
+# Estimator
 
-Python service for hybrid project estimation, Excel template filling, and Google Chat message handling. This implementation is independent of other Estimator services.
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-psycopg3-4169E1?logo=postgresql&logoColor=white)
+![Google Chat](https://img.shields.io/badge/Google%20Chat-Bot%20%26%20Drive-4285F4?logo=google&logoColor=white)
+![OpenPyXL](https://img.shields.io/badge/OpenPyXL-3.1+-217346)
+![python-docx](https://img.shields.io/badge/python--docx-1.x-2B579A)
 
-## Architecture
+An AI-assisted software estimation bot for **Google Chat** and **FastAPI** that turns project requirements into realistic, calibrated human-effort estimates across Excel estimate sheets, Ballpark Word/Google Docs, and free-form requirements.
 
-- FastAPI endpoints: `/estimate`, `/estimate/upload`, `/chat`, and `/health`.
-- CPU-bound document/workbook inspection, estimation, workbook output, synchronous Drive and PostgreSQL operations, and Chat token verification run in worker threads so they do not stall the async request loop.
-- `analyzer.py` adapts OpenAI-compatible APIs (including OpenRouter), Anthropic Messages, and Gemini `generateContent`. Provider, model, credentials, endpoint, and protocol are configured through `.env`; changing them does not change estimation rules. Compatible APIs can use the OpenAI protocol adapter.
-- `engine.py` is the only effort calculator and produces the authoritative activity ledger. It reconciles explicit coverage, shared foundations, incremental work, technology responsibility, and existing workbook effort. `standards.py` is the single source for approved numeric effort rules and canonical supporting activity aliases.
-- `documents.py` extracts TXT, MD, PDF, DOCX, XLSX, CSV, and accessible Google Docs/Sheets content.
-- `workbooks.py` preflights workbook structure before model analysis, combines sparse-cell/header/formula inspection with AI-understood hierarchy and validated source-row references, and restricts output mappings to plausible blank/numeric effort columns. Direct technology headers take precedence over AI aliases; harmless suffixes such as `React Hours` resolve to the actual `React` header. Descriptive text columns cannot be selected as effort destinations. Existing task and summary totals are reconciled with the authoritative ledger and preserved unless recalculation is requested. Merged outputs aggregate at their actual anchor. Generated workbooks are reopened and checked for hour, total, formula, and merge-layout consistency before return.
-- `analysis_cache.py` keeps up to 32 validated scopes per process for one hour. It keys them by exact analysis text and provider/model/prompt/schema/standards configuration, stores no source workbook text, and prevents duplicate concurrent requests for the same input within that process. Identical retries after workbook validation failures reuse the validated analysis; process restarts clear the cache.
-- PostgreSQL persistence stores result JSON, channel, and delivery status for message, document, workbook, and Google Chat estimates. Apply migrations `001_create_estimations.sql` and `002_add_estimation_delivery_state.sql` for existing persistence, then apply additive `003_add_chat_clarification_sessions.sql` to enable durable Chat clarification replies. Startup checks the configured database and required columns without creating or modifying schema. Migration 003 adds session, submission, and immutable revision history tables without changing existing estimate records. The clarification button is omitted until all three tables are present. The pool is disposed at shutdown. HTTP callers can provide `Idempotency-Key`; identical key/input pairs reuse one stable database identity, and a collision with a different estimate fails closed. Google Chat workbook delivery is recorded as pending, then completed or failed.
-- Google Chat validates event tokens, enforces optional domain/space allowlists, processes supported file attachments, acknowledges requests immediately with a Cards v2 processing card, and performs estimation in a FastAPI background task. Result, clarification, delivery, and error cards are posted with idempotent Google Chat API request IDs using `chat.bot` app authentication. A completed XLSX attachment is uploaded and sent with delegated user credentials only when configured; Google Chat does not support media upload with `chat.bot` app authentication.
+---
 
-## Estimation behavior
+## Business Objective
 
-Approved standards are applied centrally for CRUD APIs, authentication, payment, email, push/browser notifications, deployment, database design, project setup, QA, UI/UX, and project management. Range selections use the midpoint for normal work and upper bound for complex work, except normal payment uses its midpoint and complex payment is at least 40h. Complex QA is 37.5%. Unknown AI-proposed task hours must include a named implementation/verification breakdown that sums to the human baseline; unsupported custom hours are rejected. The AI-assisted productivity reduction is optional and off by default (`AI_PRODUCTIVITY_ENABLED=false`), so estimates reflect plain human effort. When enabled, `AI_PRODUCTIVITY_REDUCTION_PCT` (default 50) is removed once from explicitly eligible development tasks with a task-specific rationale, and the ledger records baseline, saved effort, and final hours. Supporting effort is not AI-discounted. Technology columns are populated only when explicit task-level shares are available.
+Standardize and accelerate pre-sales and engineering effort estimation across the organization by:
+- Applying **one unified set of company estimation standards** (`config/sheet_standards.json`) regardless of whether requirements arrive as chat text, PDF, Word, Google Docs, or Excel templates.
+- Eliminating manual boilerplate work on Excel estimate sheets and Ballpark Word documents while **preserving existing client formatting, formulas, and human-entered hours**.
+- Delivering consistent, auditable estimates with cost controls, idempotent job processing, and expiring download links directly in Google Chat.
 
-Normal messages, extracted documents, Google Chat, and workbooks share one activity and effort ledger. Analysis identifies covered work and incremental scope before calculation. Workbook-only code supplies validated row/column references and existing estimates, then writes and verifies that same ledger. Canonical standard rows such as Project Setup are emitted once; explicitly incremental work can be added to the same workbook row while retaining the prior standard estimate.
+---
 
-Estimates are decision support and require human review of scope, productivity eligibility, assumptions, and template mapping. Workbook matching intentionally fails closed if rows, hours, formulas, or totals cannot be reconciled safely.
+## Estimation Workflow
 
-## Setup
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-test -f .env || cp .env.example .env
+```mermaid
+flowchart LR
+    A["Chat / HTTP Input"] --> B{"Input Type"}
+    B -->|"Excel (.xlsx / GSheet)"| C["sheet_layout.py (No AI)"]
+    B -->|"Ballpark (.docx / GDoc)"| D["ballpark_layout.py + feature_list"]
+    B -->|"Text / PDF / MD / CSV"| E["analyzer.feature_list (AI)"]
+    C --> F["engine.estimate_project (AI + Calibration)"]
+    D --> F
+    E --> F
+    F --> G["standards.py (Design/PM/QA % + AI Productivity)"]
+    G -->|"Excel / Ballpark"| H["sheet_estimator.py / ballpark_estimator.py"]
+    G -->|"Text / PDF / MD / CSV"| J["Chat Card / JSON Response"]
+    H --> I["Chat Card + Shareable Download Link"]
 ```
 
-For local development checks, install `pip install -r requirements-dev.txt` (which includes runtime requirements, pytest, and Ruff).
+### Supported Inputs & Outputs
 
-Set either `DATABASE_URL` or all of `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD` in `.env`. Keep `.env` out of source control. The service binds to `127.0.0.1:8001` by default. Start locally with:
+| Input | Behavior | Output |
+|---|---|---|
+| **Excel Estimate Sheet** (`.xlsx`, Google Sheets link) | Parses modules, sub-items, technology columns, supporting rows, and formulas (`sheet_layout.py`). Preserves existing hours unless `recalculate` is requested. | Chat card + completed `.xlsx` download link |
+| **Ballpark Document** (`.docx`, Google Docs link with `Efforts` section) | Extracts requirements and specified technologies (`ballpark_layout.py`), fills missing slots (`ballpark_estimator.py`) with `±5%` ranges (`<15 hrs` single value), and preserves styles/bullets. | Chat card + completed `.docx` download link |
+| **Free-Form Requirements** (Chat text, `.pdf`, `.md`, `.txt`, `.csv`, plain `.docx` / Google Doc) | Extracts a structured feature list (`analyzer.py`) and estimates modules and supporting effort. | Chat card (or JSON from `/estimate`) |
 
+---
+
+## Technology Stack
+
+| Layer | Technology |
+|---|---|
+| **API & Async Runtime** | Python 3.12, FastAPI, Uvicorn |
+| **Database & Job Queue** | PostgreSQL, SQLAlchemy 2.0, `psycopg` (durable `SKIP LOCKED` job queue) |
+| **AI Providers** | Provider-neutral HTTP client (`httpx`) supporting OpenRouter / OpenAI-compatible, Anthropic, and Gemini APIs |
+| **Document Processing** | `openpyxl` (`.xlsx` + formula evaluation), `python-docx` (`.docx` XML run preservation), `pypdf` (`.pdf`) |
+| **Google Workspace** | `google-auth`, `google-api-python-client` (Google Chat v1, Google Drive v3 with `supportsAllDrives=True`) |
+| **Quality & Testing** | `pytest`, `ruff` |
+
+---
+
+## Company Standards & Calibration
+
+- **Scope-First Sizing (`engine.py`):** Structured JSON output requires `{screens, operations, entities, integrations, rules, complexity}` before assigning human hours per technology, plus `project_setup`, `database_design`, and `deployment`.
+- **Supporting Percentages (`config/sheet_standards.json`, `standards.py`):** **Design 10%**, **Project Management 10%**, and **QA 15%** of `development + project_setup + database_design` (floored).
+- **Optional AI Productivity Model (`ai-prod-v1`):** Off by default (`AI_PRODUCTIVITY_ENABLED`); when enabled, applied at most once to newly estimated development hours.
+- **Calibration (`sheet_calibration.py`):** Uses `calibration/examples.json` for role-based company norms (`mobile`, `web`, `backend`, `other`) and comparable past module examples.
+
+---
+
+## Practical Usage Examples
+
+### Google Chat
+- **Estimate a Ballpark Google Doc:**
+  > `@Estimator_V2 https://docs.google.com/document/d/<doc-id>/edit`
+- **Recalculate all pre-filled hours in an attached `.xlsx` or `.docx`:**
+  > `@Estimator_V2 recalculate` *(with file attached or linked)*
+- **Combine a Ballpark `.docx` with extra context (e.g., `.pdf` or `.md`):**
+  Attach both files in the same Chat message; the `.pdf`/`.md` text is appended as additional requirements context.
+
+### Direct HTTP API (when `API_KEY` is set)
 ```bash
-python run.py
+# Estimate plain text requirements
+curl -X POST "http://127.0.0.1:8001/estimate" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -d '{"requirements": "Web portal with login, dashboard, and Stripe billing in React and Node.js."}'
+
+# Upload and fill a Ballpark .docx or Excel .xlsx (add ?recalculate=true to overwrite existing hours)
+curl -X POST "http://127.0.0.1:8001/estimate/upload?recalculate=true" \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -F "file=@path/to/ballpark.docx" \
+  -o completed.docx
 ```
 
-Configure `AI_PROVIDER`, `AI_MODEL`, `AI_API_KEY`, and `AI_BASE_URL` for the selected service. `AI_API_STYLE` selects `openai`, `anthropic`, `gemini`, or `auto`; OpenRouter and other OpenAI-compatible services use `openai`. `AI_STRUCTURED_OUTPUT` accepts `auto`, `json`, `json_schema`, or `none`; all output is normalized and validated against the application `ProjectScope` contract. Native schema output is sent only when selected, and OpenRouter is asked to require a route that supports the requested parameters. The provider contract uses task references; the application derives canonical activity IDs, custom effort totals, and workbook supporting references before applying full business validation. `AI_TEMPERATURE` is optional and omitted when unset or when `AI_MODEL_CAPABILITIES_JSON` declares `temperature:false`. `AI_MAX_TOKENS` is optional except the Anthropic Messages protocol requires it. Reasoning and provider-specific parameters are optional; use `AI_EXTRA_PARAMS_JSON` for additional API parameters accepted by the selected provider. Configure timeout, input limit, retry policy (one retry for transient errors), and cost controls using the corresponding `AI_*` variables in `.env.example`. `AI_VALIDATION_REPAIR_MAX_ATTEMPTS` is bounded to `0` or `1` and defaults to `0`; setting it to `1` permits one extra same-provider/model request that replaces only task records identified by validation, then reruns complete scope validation. The response is rejected if the repair changes task identity, valid task slots, unapproved fields, or fails revalidation. There is no automatic provider or model fallback. Token usage and reported cost are logged without requirement text. The configured cost ceiling is enforced cumulatively over retries and any correction; configure rates and an output-token ceiling for preflight reservation.
+---
 
-For a workbook-wide charge limit, set `AI_MAX_COST_USD_PER_WORKBOOK`, `AI_WORKBOOK_MAX_TOKENS`, and both per-million-token rates. The workbook limit includes analysis batches and transient provider retries; workbook row validation never triggers a paid AI correction request. The workbook response contract allows one exact source row per activity, while covered details are represented as separate zero-effort activities. Message and document correction remains available under `AI_VALIDATION_REPAIR_MAX_ATTEMPTS`. The rates must match the selected provider and model; update them when switching models. The app reserves a conservative estimate before each call and stops before a call that would exceed the remaining budget. Provider billing may differ from configured rates, so check reported usage after model or price changes.
+## Reliability & Security
 
-For Google Chat, configure the registered audience/project number and a service account using `GOOGLE_CHAT_SERVICE_ACCOUNT_JSON` or `GOOGLE_APPLICATION_CREDENTIALS`. Enable the Google Chat API, register the app's HTTPS event URL, and add the bot to spaces where it should send messages. The app service account uses the least-privilege `chat.bot` scope for asynchronous cards and messages. Text-estimate clarification replies use Cards v2 dialogs and require migration 003 plus PostgreSQL persistence; they are authorized against the original requester, space, message, and current session version. Clarification revisions are durable; unchanged effort retains the existing estimate record and changed effort creates a new immutable estimate record. Google Docs and Sheets must be accessible to that identity. To attach a generated workbook directly in Chat, configure `GOOGLE_CHAT_IMPERSONATED_USER` and Workspace domain-wide delegation for the `chat.messages.create` scope; this user-authenticated path is only needed for file attachments. Without it, text estimates and cards work, but Chat workbook uploads stop before paid AI analysis and direct the user to Swagger for a downloadable result. Workspace domains and Chat spaces may be restricted with allowlists. `GOOGLE_CHAT_AUDIENCE` must match the audience configured for the deployed Chat endpoint (or use the project-number verifier supported by this app). JWT verification cannot be disabled in production. Google Cloud resources, Workspace permissions, public HTTPS hosting, and credentials are provisioned outside this codebase.
+- **Durable Jobs & Idempotency:** Chat events are persisted in PostgreSQL before returning `200 OK`; worker leases recover interrupted jobs without duplicate AI calls or duplicate cards.
+- **Cost & Rate Limits:** Per-workbook `AICostBudget` reservation, 1-hour in-memory caching, and daily per-user/global limits (`usage_counters`).
+- **Shareable Download Links:** 256-bit random tokens (`downloads.py`) open the completed file directly from the Chat card without signing in and can be shared. Only SHA-256 hashes are stored, tokens are redacted from logs, and expired files are purged hourly after `DOWNLOAD_LINK_EXPIRY_DAYS` (default `7`) while estimation history is preserved.
+- **Hardened Surface:** `/chat` verifies Google's bearer token and allowlists; `/estimate` and `/estimate/upload` return `404` unless `API_KEY` is configured; `/docs` is disabled in production; Office files are checked for zip bombs.
 
-## Estimate sheets (XLSX)
+---
 
-Sheets use their own pipeline (`sheet_layout.py`, `sheet_estimator.py`); this replaces the row-by-row workbook analysis described elsewhere in this file.
+## Setup, Google Chat & Calibration
 
-- Structure is read without AI: header row, hour columns, modules and their detail rows, merged hour cells, standard rows, and formulas. Nothing depends on fixed row numbers or technologies.
-- One compact AI request returns hours per module and hour column. Hours go in the top cell of each merged block. Existing hours are kept unless the message says "recalculate"; formulas are never overwritten.
-- `config/sheet_standards.json` holds the Project Setup, Database Design and Deployment hours, the Design / PM / QA percentages used when a sheet has no formulas, and the header keywords that classify columns.
-- `calibration/examples.json` holds human estimates shown to the AI as examples. Add filled sheets to `calibration/human_sheets/` and run `.venv/bin/python scripts/build_calibration.py calibration/human_sheets/*.xlsx`.
+```bash
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+cp .env.example .env
 
-## Completed-sheet download links
+# Back up, then apply migrations in order (startup refuses an older schema; rollback scripts in migrations/rollback/)
+pg_dump -Fc -f backups/estimator.dump estimator
+for f in migrations/00*.sql; do psql -v ON_ERROR_STOP=1 -d estimator -f "$f"; done
 
-Without Workspace delegation, Google Chat replies include a **Download completed sheet** button instead of an attachment. Set `PUBLIC_BASE_URL` (the ngrok URL locally, the permanent URL when deployed) and apply `migrations/004_add_workbook_downloads.sql`. Links last `DOWNLOAD_LINK_EXPIRY_DAYS` (default 7). Each link carries a 256-bit random token; only its SHA-256 hash is stored, tokens are removed from request logs, and wrong or expired links get the same 404. Expired files are deleted hourly; the estimate records in `estimations` are kept. Anyone holding an unexpired link can download the file, the same as anyone who can see a Chat attachment. If `GOOGLE_CHAT_IMPERSONATED_USER` is configured, the file is attached instead.
+# Optional: rebuild calibration examples from local human-filled sheets
+.venv/bin/python scripts/calibration.py build calibration/human_sheets/*.xlsx
 
-## API usage
+# Start server (port 8001)
+.venv/bin/python run.py
+```
 
-`POST /estimate` accepts JSON such as `{"requirements":"Build a customer portal with registration, login, and order history."}`. `POST /estimate/upload` accepts a file in multipart field `file`; XLSX returns a completed workbook and headers for grand total, development, supporting, workbook-mapped, and unmapped-supporting hours. Supporting effort stays in the ledger when no valid supporting destination exists and is not forced into a development technology column. Workbook analysis uses coordinate-aware evidence across all populated rows and splits large inputs by content size without a fixed last row. Independent features receive distinct effort; detail rows already covered by a parent feature may remain blank while retaining traceable source evidence. Rows with descriptions or existing effort must be represented before filling unless their output is a nonwritable formula. `X-Analysis-Cache` reports `miss`, `hit`, or `refreshed`. Errors include a request ID, stage, diagnostic code, and message. Existing numeric estimates are preserved by default; pass `recalculate=true` to replace them. Formulas are never overwritten. Formula totals are not verified against the ledger because this application does not calculate spreadsheets; `X-Workbook-Formula-Totals: unverified` flags their presence, and the file requests recalculation when opened. Office archive expansion and PDF pages are bounded. Unsupported workbook features are rejected before analysis rather than stripped. Text/document input returns JSON. Configure the upload limit with `MAX_UPLOAD_MB`.
+- **Google Chat & Drive:** Configure `GOOGLE_CHAT_AUDIENCE` or `GOOGLE_CHAT_PROJECT_NUMBER` and `GOOGLE_APPLICATION_CREDENTIALS` (file mode `600`). The bot uses `chat.bot` for Chat and `drive.readonly` (`supportsAllDrives=True`) for Google Docs/Sheets links, which must be shared with the service account `client_email`.
+- **Public URL:** Set `PUBLIC_BASE_URL` to your HTTPS address (ngrok for local development, or your permanent server URL in production) to enable download links.
 
-Identical retries reuse validated analysis without another provider request. To explicitly request a new AI analysis, call `/estimate/upload?refresh_analysis=true`; this contacts the configured provider again and may incur a charge. The refreshed scope replaces the cache entry for that input and model configuration.
+```bash
+# Offline tests (no AI requests)
+PYTHONPATH=src .venv/bin/python -m pytest
 
-`POST /chat` accepts a Google Chat event. It responds immediately with a processing card and runs supported text/attachment analysis in a background task. Final estimates, clarification requests, workbook completion, and errors are sent as Cards v2 messages in the original conversation. It supports up to five supported attachments (only one XLSX workbook per request). Add “recalculate” to the message to replace existing workbook estimates. The estimate card and completed workbook use the same authoritative ledger. Google Chat media upload requires delegated user credentials; asynchronous bot cards and text use the app's `chat.bot` identity. Background tasks run in the API process, so a durable external job broker is not configured in this deployment.
+# Lint
+.venv/bin/ruff check src tests scripts
 
-Workbook content is treated as project data and cannot override approved estimation standards. This version has no external approval registry for custom workbook-specific rules, so it uses the centralized approved standards rather than trusting rules written into an uploaded workbook.
+# PostgreSQL integration tests (isolated disposable database)
+TEST_DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost/estimator_test \
+    PYTHONPATH=src .venv/bin/python -m pytest tests/test_database.py
 
-## Checks
+# Calibration evaluation (dry run; add --live --max-cost 1.00 for paid run)
+.venv/bin/python scripts/calibration.py evaluate calibration/human_sheets/*.xlsx
+```
 
-Run `.venv/bin/pytest`, `.venv/bin/ruff check src tests run.py`, and `.venv/bin/ruff format --check src tests run.py`. Offline checks cover calculator rules, API flow without billable AI calls, provider request configuration, supported document extraction, workbook mapping and reconciliation, and parsing. PostgreSQL integration uses only an explicitly isolated `TEST_DATABASE_URL`; without it, only local database behavior is verified. Live Google Workspace access and model quality require credentials and are not exercised in local checks.
+---
+
+## Known Limitations
+
+- **Calibration Dataset Size:** `calibration/examples.json` currently includes 2 reference projects; expanding `calibration/human_sheets/` with more diverse projects (via `scripts/calibration.py build`) improves accuracy for niche stacks.
+- **Word Table `Efforts` Sections:** `ballpark_layout.py` expects paragraph-based `Efforts` sections (`.docx` files placing `Efforts` inside a Word table fall back to text-only estimation).
+- **Cross-Format Granularity:** Free-form text/PDF/Word inputs rely on `FEATURE_PROMPT` to split modules, whereas `.xlsx` sheets use exact human-defined rows, so module counts can differ between text and sheet formats.
+- **Single-Turn Chat Context:** Each Google Chat message or thread reply is processed independently from the text, links, and attachments included in that message.

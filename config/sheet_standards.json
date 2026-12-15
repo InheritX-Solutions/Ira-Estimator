@@ -1,20 +1,55 @@
 {
-  "_comment": "Company standards for filling estimate sheets. Edit values here; no code change is needed. Column roles are detected from technology column headers using the keywords below (checked in order: mobile, backend, web).",
+  "_comment": "Company estimation standards, used for every input format (chat text, documents, Google Docs and estimate sheets). Edit values here; no code change is needed. Change 'version' whenever a value changes: each estimate records the version and a fingerprint of this file.",
+  "version": "2.0.0",
+
   "column_role_keywords": {
-    "mobile": ["react native", "reactnative", "flutter", "ios", "android", "swift", "kotlin", "xamarin", "ionic", "mobile"],
-    "backend": ["node", "nodejs", "nest", "express", "python", "django", "flask", "fastapi", "laravel", "php", "java", "spring", ".net", "dotnet", "c#", "golang", "go", "ruby", "rails", "backend", "back end", "api", "server"],
-    "web": ["react", "next", "angular", "vue", "nuxt", "svelte", "html", "css", "frontend", "front end", "web", "admin", "wordpress", "shopify"]
+    "_comment": "Classifies a technology (a sheet's hour column, or a stack named in the requirements) as mobile, backend or web. Checked in that order, so 'React Native' is mobile and 'React' is web. Anything else is 'other'.",
+    "mobile": ["react native", "reactnative", "flutter", "dart", "ios", "android", "swift", "swiftui", "kotlin", "xamarin", "maui", "ionic", "mobile"],
+    "backend": ["node", "nodejs", "node.js", "nest", "nestjs", "express", "python", "django", "flask", "fastapi", "laravel", "php", "java", "spring", ".net", "dotnet", "c#", "golang", "go", "ruby", "rails", "backend", "back end", "back-end", "api", "server"],
+    "web": ["react", "reactjs", "react js", "next", "nextjs", "next.js", "angular", "vue", "nuxt", "svelte", "html", "css", "javascript", "typescript", "frontend", "front end", "front-end", "web", "admin", "wordpress", "shopify", "sanity", "sanity cms", "strapi", "contentful", "webflow", "cms"]
   },
-  "fixed_hours": {
-    "_comment": "Hours written on the sheet's Project Setup / Database Design / Deployment rows, per column role. 'single' is used when the sheet has one Hours column. 'fallback' goes to the first column when no column has a matching role.",
-    "project_setup": {"mobile": 16, "web": 16, "backend": 12, "other": 8, "single": 40},
-    "database_design": {"backend": 10, "fallback": 10, "single": 10},
-    "deployment": {"mobile": 26, "web": 8, "backend": 10, "other": 8, "single": 40}
+
+  "supporting": {
+    "_comment": "Project setup, database design and deployment are estimated for each project from its scope (modules, platforms, integrations, data model), using the human examples in the calibration file as reference. Design, project management and QA are company percentages of the base below, rounded down like the standard template. A sheet's own formulas always take precedence.",
+    "estimated": {
+      "project_setup": "Repository, framework, environments, CI and shared foundations, once per technology that is developed.",
+      "database_design": "Data model and schema design, normally on the backend technology; scales with the number of entities and integrations. Use 0 when there is no custom database schema (for example a static site or a headless-CMS-only site).",
+      "deployment": "One-time deployment to the live environment for each deployed technology (store release for mobile apps, hosting for web and backend)."
+    },
+    "percentages": {
+      "design": 10,
+      "project_management": 10,
+      "qa": 15
+    },
+    "percentage_base": ["development", "project_setup", "database_design"]
   },
-  "percentages": {
-    "_comment": "Used only when the sheet has a Design / Project Management / QA row WITHOUT its own formula. Sheet formulas always win. Base = development + project setup + database design (deployment excluded), rounded down like the standard template.",
-    "design": 10,
-    "project_management": 10,
-    "qa": 15
+
+  "ai_productivity": {
+    "_comment": "Approved AI-assisted productivity model (rule ai-prod-v1). Switched on or off with AI_PRODUCTIVITY_ENABLED (off by default). When on, it is applied exactly once, to newly estimated development hours only: 30% of the work is AI-assisted, that share is reduced by the task type's gain times the technology multiplier, 25% of the saving is added back for reviewing AI output, and hours never fall below 75% of the human estimate. Supporting effort and hours already in a sheet are never reduced.",
+    "rule_version": "ai-prod-v1",
+    "human_share_pct": 70,
+    "ai_assist_share_pct": 30,
+    "verification_overhead_pct": 25,
+    "min_effort_floor_pct": 75,
+    "default_task_gain_pct": 20,
+    "task_type_gain_pct": {
+      "boilerplate_crud": 40,
+      "ui_component": 35,
+      "api_endpoint": 30,
+      "integration": 20,
+      "security_auth": 15,
+      "architecture_db": 15
+    },
+    "technology_multipliers": {
+      "_comment": "Matched against the technology name (case and punctuation ignored), then against its role (mobile, web, backend). Unlisted technologies use 1.0.",
+      "flutter": 1.0,
+      "react": 1.05,
+      "python": 1.05,
+      "nodejs": 1.0,
+      "node": 1.0,
+      "mobile": 1.0,
+      "web": 1.0,
+      "backend": 1.0
+    }
   }
 }

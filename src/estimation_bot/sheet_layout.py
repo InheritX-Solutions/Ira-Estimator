@@ -13,17 +13,12 @@ code changes. It never writes to the workbook.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
-from functools import lru_cache
-from pathlib import Path
 
 from openpyxl.worksheet.worksheet import Worksheet
 
-from .config import settings
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from .standards import column_role
 
 MODULE_HEADERS = {
     "module",
@@ -111,18 +106,15 @@ SUPPORT_LABELS = {
         "backenddeployment",
     },
     "design": {"design", "uiux", "uiuxdesign", "uidesign", "uxdesign", "designing", "uiandux"},
-    "project_management": {"projectmanagement", "pm", "management"},
+    "project_management": {
+        "projectmanagement",
+        "pm",
+        "management",
+        "analysisprojectmanagement",
+        "analysisandprojectmanagement",
+    },
     "qa": {"qualityassurance", "qa", "testing", "qatesting", "qaandtesting"},
     "total": {"total", "totalhours", "grandtotal", "totaleffort", "totalestimate"},
-}
-FIXED_KINDS = ("project_setup", "database_design", "deployment")
-PERCENT_KINDS = ("design", "project_management", "qa")
-ROLE_LABELS = {
-    "mobile": "mobile app",
-    "web": "web frontend",
-    "backend": "backend",
-    "other": "other",
-    "single": "all work (single hours column)",
 }
 MAX_HEADER_SCAN_ROWS = 80
 MAX_OUTPUT_COLUMNS = 20
@@ -144,39 +136,21 @@ def text(value: object) -> str:
     return re.sub(r"\s+", " ", str(value)).strip()
 
 
-def _resolve_path(path: str) -> Path:
-    candidate = Path(path)
-    if candidate.is_absolute() or candidate.exists():
-        return candidate
-    return PROJECT_ROOT / candidate
+def _is_description_header(key: str) -> bool:
+    """'Description', and qualified forms such as 'Web Page Description' or 'Feature Details'."""
+    return key in DESCRIPTION_HEADERS or key.endswith(("description", "descriptions", "details"))
 
 
-@lru_cache(maxsize=4)
-def _load_standards(path: str) -> dict:
-    try:
-        data = json.loads(_resolve_path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Sheet standards file could not be read: {path}") from exc
-    for key in ("column_role_keywords", "fixed_hours", "percentages"):
-        if not isinstance(data.get(key), dict):
-            raise RuntimeError(f"Sheet standards file is missing '{key}'.")  # noqa: TRY004
-    return data
-
-
-def sheet_standards() -> dict:
-    return _load_standards(settings.sheet_standards_path)
-
-
-def column_role(label: str) -> str:
-    """Classify a technology column header as mobile, backend, web, or other."""
-    lowered = label.casefold()
-    keywords = sheet_standards()["column_role_keywords"]
-    for role in ("mobile", "backend", "web"):
-        for keyword in keywords.get(role, []):
-            pattern = r"(?<![a-z0-9])" + re.escape(keyword.casefold()) + r"(?![a-z0-9])"
-            if re.search(pattern, lowered):
-                return role
-    return "other"
+def _holds_text(ws: Worksheet, col: int, first_row: int) -> bool:
+    """Hour columns hold numbers, formulas or short marks; a column of sentences does not."""
+    sentences = 0
+    for row in range(first_row, ws.max_row + 1):
+        value = ws.cell(row, col).value
+        if isinstance(value, str) and not value.startswith("=") and len(value.split()) >= 3:
+            sentences += 1
+            if sentences >= 3:
+                return True
+    return False
 
 
 def support_kind(label: str) -> str | None:
@@ -251,10 +225,6 @@ class SheetLayout:
     formula_rows: list[int]
     metadata: list[str]
 
-    @property
-    def single_hours_column(self) -> bool:
-        return len(self.columns) == 1 and self.columns[0].role == "single"
-
 
 def _is_formula(cell) -> bool:
     return cell.data_type == "f" or (isinstance(cell.value, str) and cell.value.startswith("="))
@@ -308,7 +278,7 @@ def _find_header(ws: Worksheet) -> tuple[int, int, int | None, int | None] | Non
                 module_col = col
             elif key in SUB_HEADERS and sub_col is None:
                 sub_col = col
-            elif key in DESCRIPTION_HEADERS and description_col is None:
+            elif _is_description_header(key) and description_col is None:
                 description_col = col
         if module_col is not None and (sub_col is not None or description_col is not None):
             return row, module_col, sub_col, description_col
@@ -372,7 +342,12 @@ def _find_output_columns(
             label = "Hours"
         elif top and not below:
             cleaned = re.sub(r"\b(hours?|hrs|effort)\b", "", top, flags=re.IGNORECASE).strip()
-            if cleaned and column_role(cleaned) != "other":
+            if (
+                cleaned
+                and column_role(cleaned) != "other"
+                and not _is_description_header(top_key)
+                and not _holds_text(ws, col, header_row + 1)
+            ):
                 label = top
         if below_key in HOURS_GROUP_HEADERS:
             label = "Hours"
