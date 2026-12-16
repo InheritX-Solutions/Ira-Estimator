@@ -525,6 +525,7 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         raise InputError("Send no more than five files per request.")
     text = str(message.get("argumentText") or message.get("text") or "").strip()
     files: list[tuple[str, bytes]] = []
+    seen_drive_ids: dict[str, str] = {}
     limit = settings.max_upload_mb * 1024 * 1024
     for attachment in attachments:
         name = attachment.get("contentName") or attachment.get("name") or "attachment"
@@ -535,14 +536,14 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         if data_ref.get("resourceName"):
             data = await asyncio.to_thread(download_chat_attachment, data_ref["resourceName"])
         elif drive_ref.get("driveFileId"):
-            name, data, is_sheet = await asyncio.to_thread(
-                fetch_google_link, drive_ref["driveFileId"]
-            )
+            drive_id = str(drive_ref["driveFileId"])
+            name, data, is_sheet = await asyncio.to_thread(fetch_google_link, drive_id)
             name = (
                 name
                 if is_sheet or name.lower().endswith((".docx", ".txt"))
                 else name + ".txt"
             )
+            seen_drive_ids[drive_id] = name
         else:
             raise InputError(f"Could not read the attached file '{name}'.")
         if len(data) > limit:
@@ -550,13 +551,17 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         files.append((name, data))
     try:
         for url, file_id in google_links(text):
+            if file_id in seen_drive_ids:
+                text = text.replace(url, f"[Linked document: {seen_drive_ids[file_id]}]")
+                continue
             name, data, is_sheet = await asyncio.to_thread(fetch_google_link, file_id)
-            text = text.replace(url, f"[Linked document: {name}]")
             kept_name = (
                 name
                 if is_sheet or name.lower().endswith((".docx", ".txt"))
                 else name + ".txt"
             )
+            seen_drive_ids[file_id] = kept_name
+            text = text.replace(url, f"[Linked document: {kept_name}]")
             files.append((kept_name, data))
     except ValueError as exc:
         raise InputError(str(exc)) from exc

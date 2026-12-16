@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     allowed_workspace_domains: str = ""
     allowed_chat_spaces: str = ""
     max_upload_mb: int = 20
+    show_ai_cost_in_card: bool = False
 
     @model_validator(mode="after")
     def assemble_database_url(self):

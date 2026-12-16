@@ -5,6 +5,7 @@ import re
 from html import escape
 
 from .ballpark_estimator import format_range
+from .config import settings
 from .standards import SUPPORT_TITLES
 
 CARD_ID = "estimator-status"
@@ -231,6 +232,22 @@ def estimate_card(
                 [_paragraph("\n".join(f"• {item}" for item in flags))],
                 collapsible=True,
             )
+        )
+    if settings.show_ai_cost_in_card:
+        calls = int(getattr(estimate, "ai_calls", 0) or 0)
+        cost = float(getattr(estimate, "ai_cost_usd", 0.0) or 0.0)
+        elapsed = float(getattr(estimate, "elapsed_seconds", 0.0) or 0.0)
+        model = str(getattr(estimate, "model", "") or "").strip()
+        cost_label = (
+            "API cost · $0.0000 (cached)"
+            if calls == 0 and cost == 0
+            else f"API cost · ${cost:.4f}"
+        )
+        detail = f"{calls} AI {'call' if calls == 1 else 'calls'} · {elapsed:.1f}s"
+        if model:
+            detail += f" · {model}"
+        sections.append(
+            _section("AI usage", [_decorated("DESCRIPTION", cost_label, bottom_label=detail)])
         )
     fallback = (
         f"{estimate.project_name}: total {total_text}; development "
