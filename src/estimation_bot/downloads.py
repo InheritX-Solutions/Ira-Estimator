@@ -22,7 +22,8 @@ from .config import settings
 
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 DOWNLOAD_PATH = "/downloads/"
-_PATH_IN_LOG = re.compile(r"(/downloads/)[^\s?\"']+")
+VIEW_PATH = "/view/"
+_PATH_IN_LOG = re.compile(r"(/(?:downloads|view)/)[^\s?\"']+")
 
 
 def token_hash(token: str) -> str:
@@ -61,6 +62,12 @@ def content_disposition(filename: str) -> str:
 
 def _url(token: str) -> str:
     return f"{settings.public_base_url}{DOWNLOAD_PATH}{token}"
+
+
+def view_url_for(download_url: str) -> str:
+    if DOWNLOAD_PATH in download_url:
+        return download_url.replace(DOWNLOAD_PATH, VIEW_PATH, 1)
+    return ""
 
 
 def new_download(filename: str, content: bytes, requester_email: str) -> tuple[str, datetime, dict]:
@@ -105,10 +112,13 @@ class RedactDownloadTokens(logging.Filter):
         if isinstance(record.args, tuple):
             record.args = tuple(
                 self._clean(str(item))
-                if not isinstance(item, (int, float)) and DOWNLOAD_PATH in str(item)
+                if not isinstance(item, (int, float))
+                and (DOWNLOAD_PATH in str(item) or VIEW_PATH in str(item))
                 else item
                 for item in record.args
             )
-        if isinstance(record.msg, str) and DOWNLOAD_PATH in record.msg:
+        if isinstance(record.msg, str) and (
+            DOWNLOAD_PATH in record.msg or VIEW_PATH in record.msg
+        ):
             record.msg = self._clean(record.msg)
         return True

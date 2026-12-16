@@ -42,7 +42,9 @@ from .chat_cards import error_card, estimate_card, processing_card, welcome_card
 from .config import settings
 from .documents import extract, fetch_google_link, google_links
 from .engine import Outcome, estimate_input, estimate_requirements
+from .google_writers import update_google_doc_efforts, update_google_sheet
 from .models import Estimate
+from .preview import render_preview_html
 
 CLEANUP_INTERVAL_SECONDS = 60 * 60
 IDLE_POLL_SECONDS = 5
@@ -282,6 +284,39 @@ async def download_workbook(token: str):
     )
 
 
+@app.get("/view/{token}", include_in_schema=False)
+async def view_workbook(token: str):
+    if not downloads.TOKEN_PATTERN.fullmatch(token):
+        return _not_found()
+    try:
+        found = await asyncio.to_thread(
+            database.find_download, downloads.token_hash(token), datetime.now(UTC)
+        )
+    except (RuntimeError, SQLAlchemyError) as exc:
+        log.error("Preview lookup failed error_type=%s", type(exc).__name__)
+        return _page(503, "Temporarily unavailable", "Please try again in a few minutes.")
+    if found is None:
+        return _not_found()
+    try:
+        content = await asyncio.to_thread(database.read_download, found["id"])
+        html = await asyncio.to_thread(
+            render_preview_html,
+            found["filename"],
+            content,
+            download_href=f"{downloads.DOWNLOAD_PATH}{token}",
+        )
+    except (LookupError, ValueError, BadZipFile, InvalidFileException):
+        return _not_found()
+    return HTMLResponse(
+        html,
+        headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            "Cache-Control": "no-store, private",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
+    )
+
+
 # --------------------------------------------------------------------------- Google Chat
 
 
@@ -427,11 +462,13 @@ async def _process(job: dict) -> None:
             job["status_message"] = str(posted.get("name", ""))
             await asyncio.to_thread(database.set_status_message, job["id"], job["status_message"])
         estimate, download_url, expires, filename = await _estimate_for(job)
+        view_url = estimate.view_url or downloads.view_url_for(download_url)
         card = estimate_card(
             estimate,
             download_url=download_url,
             download_expiry=downloads.format_expiry(expires) if expires else "",
             filename=filename,
+            view_url=view_url,
         )
         await _show(job, card, "result")
         await asyncio.to_thread(database.set_delivery_status, job["estimate_id"], "completed")
@@ -468,7 +505,7 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
             if link is None:
                 return estimate, "", None, ""
             return estimate, *link
-    text, workbook = await _chat_inputs(job["payload"])
+    text, workbook, primary_drive_id = await _chat_inputs_with_source(job["payload"])
     if workbook is not None and not downloads.links_available():
         needs_link = not workbook[0].lower().endswith(".docx")
         if not needs_link:
@@ -497,6 +534,27 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
         url, expires, row = downloads.new_download(
             outcome.filename, outcome.workbook, job["requester_email"]
         )
+        if primary_drive_id:
+            if outcome.filename.lower().endswith(".xlsx"):
+                ok, warning = await asyncio.to_thread(
+                    update_google_sheet, primary_drive_id, outcome.cell_writes
+                )
+                if ok:
+                    outcome.estimate.view_url = (
+                        f"https://docs.google.com/spreadsheets/d/{primary_drive_id}/edit"
+                    )
+                elif warning:
+                    outcome.estimate.notes.append(warning)
+            elif outcome.filename.lower().endswith(".docx"):
+                ok, warning = await asyncio.to_thread(
+                    update_google_doc_efforts, primary_drive_id, outcome.doc_slots
+                )
+                if ok:
+                    outcome.estimate.view_url = (
+                        f"https://docs.google.com/document/d/{primary_drive_id}/edit"
+                    )
+                elif warning:
+                    outcome.estimate.notes.append(warning)
     channel_source = (
         "google_chat_doc"
         if outcome.workbook is not None and outcome.filename.lower().endswith(".docx")
@@ -519,12 +577,21 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
 
 async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
     """Message text, attached files and linked Google files of one Chat message."""
+    text, primary, _ = await _chat_inputs_with_source(event)
+    return text, primary
+
+
+async def _chat_inputs_with_source(
+    event: dict,
+) -> tuple[str, tuple[str, bytes] | None, str]:
+    """Message text, primary fillable file, and its Google Drive ID (if linked)."""
     message = event.get("message") or {}
     attachments = message.get("attachment") or []
     if len(attachments) > 5:
         raise InputError("Send no more than five files per request.")
     text = str(message.get("argumentText") or message.get("text") or "").strip()
     files: list[tuple[str, bytes]] = []
+    drive_id_by_item: dict[int, str] = {}
     seen_drive_ids: dict[str, str] = {}
     limit = settings.max_upload_mb * 1024 * 1024
     for attachment in attachments:
@@ -533,22 +600,26 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         drive_ref = attachment.get("driveDataRef") or {}
         if Path(name).suffix.lower() not in SUPPORTED_FILES and not drive_ref:
             raise InputError(f"Unsupported file type: {Path(name).suffix or name}")
+        attached_drive_id = ""
         if data_ref.get("resourceName"):
             data = await asyncio.to_thread(download_chat_attachment, data_ref["resourceName"])
         elif drive_ref.get("driveFileId"):
-            drive_id = str(drive_ref["driveFileId"])
-            name, data, is_sheet = await asyncio.to_thread(fetch_google_link, drive_id)
+            attached_drive_id = str(drive_ref["driveFileId"])
+            name, data, is_sheet = await asyncio.to_thread(fetch_google_link, attached_drive_id)
             name = (
                 name
                 if is_sheet or name.lower().endswith((".docx", ".txt"))
                 else name + ".txt"
             )
-            seen_drive_ids[drive_id] = name
+            seen_drive_ids[attached_drive_id] = name
         else:
             raise InputError(f"Could not read the attached file '{name}'.")
         if len(data) > limit:
             raise InputError(f"'{name}' exceeds the {settings.max_upload_mb} MB limit.")
-        files.append((name, data))
+        item = (name, data)
+        files.append(item)
+        if attached_drive_id:
+            drive_id_by_item[id(item)] = attached_drive_id
     try:
         for url, file_id in google_links(text):
             if file_id in seen_drive_ids:
@@ -562,7 +633,9 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
             )
             seen_drive_ids[file_id] = kept_name
             text = text.replace(url, f"[Linked document: {kept_name}]")
-            files.append((kept_name, data))
+            item = (kept_name, data)
+            files.append(item)
+            drive_id_by_item[id(item)] = file_id
     except ValueError as exc:
         raise InputError(str(exc)) from exc
     workbooks = [item for item in files if item[0].lower().endswith(".xlsx")]
@@ -570,6 +643,7 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         raise InputError("Send one Excel estimate sheet per request.")
     docx_files = [item for item in files if item[0].lower().endswith(".docx")]
     primary = workbooks[0] if workbooks else (docx_files[0] if docx_files else None)
+    primary_drive_id = drive_id_by_item.get(id(primary), "") if primary is not None else ""
     parts = [text]
     for name, data in files:
         if primary is not None and (name, data) == primary:
@@ -579,4 +653,4 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
                 parts.append(f"[{name}]\n{await extract(name, data)}")
             except ValueError as exc:
                 raise InputError(f"'{name}' could not be read: {exc}") from exc
-    return "\n\n".join(part for part in parts if part), primary
+    return "\n\n".join(part for part in parts if part), primary, primary_drive_id

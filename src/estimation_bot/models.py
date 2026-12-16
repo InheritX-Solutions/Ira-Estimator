@@ -102,6 +102,7 @@ class Estimate(BaseModel):
     ai_calls: int = 0
     ai_cost_usd: float = 0.0
     elapsed_seconds: float = 0.0
+    view_url: str = ""
 
 
 def whole(value: float) -> int | float:
