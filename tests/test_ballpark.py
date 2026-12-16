@@ -391,6 +391,6 @@ def test_download_google_file_handles_drive_404_and_all_drives(monkeypatch):
         lambda *a, **kw: SimpleNamespace(files=lambda: FakeFiles()),
     )
 
-    with pytest.raises(ValueError, match="shared with the Estimator service account"):
+    with pytest.raises(ValueError, match="shared with the Ira service account"):
         documents.download_google_file("missing-doc-id")
     assert calls[0]["supportsAllDrives"] is True

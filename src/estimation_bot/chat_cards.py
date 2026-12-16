@@ -5,6 +5,7 @@ import re
 from html import escape
 
 from .ballpark_estimator import format_range
+from .config import settings
 from .standards import SUPPORT_TITLES
 
 CARD_ID = "estimator-status"
@@ -80,7 +81,7 @@ def _display_hours(value: float, rng: tuple[int, int] | None = None) -> str:
 
 
 def welcome_card() -> dict:
-    title = "Welcome to Estimator"
+    title = "Welcome to Ira"
     subtitle = "Project effort, clearly explained"
     intro = "Describe the project or attach a supported requirements file."
     sections = [
@@ -111,7 +112,7 @@ def welcome_card() -> dict:
 
 def processing_card(request_id: str) -> dict:
     reference = short_reference(request_id)
-    title = "Estimator · Preparing estimate"
+    title = "Ira · Preparing estimate"
     subtitle = "Reviewing your requirements"
     sections = [
         _section(
@@ -123,7 +124,7 @@ def processing_card(request_id: str) -> dict:
         )
     ]
     return _message(
-        title, subtitle, sections, f"Estimator is preparing your result. Reference: {reference}"
+        title, subtitle, sections, f"Ira is preparing your result. Reference: {reference}"
     )
 
 
@@ -143,10 +144,10 @@ def error_card(message: str, request_id: str) -> dict:
         _section("Reference", [_paragraph(reference)], collapsible=True),
     ]
     return _message(
-        "Estimator · Couldn’t complete the request",
+        "Ira · Couldn’t complete the request",
         "No estimate was delivered",
         sections,
-        f"Estimator could not complete this request. Reference: {reference}",
+        f"Ira could not complete this request. Reference: {reference}",
     )
 
 
@@ -232,6 +233,22 @@ def estimate_card(
                 collapsible=True,
             )
         )
+    if settings.show_ai_cost_in_card:
+        calls = int(getattr(estimate, "ai_calls", 0) or 0)
+        cost = float(getattr(estimate, "ai_cost_usd", 0.0) or 0.0)
+        elapsed = float(getattr(estimate, "elapsed_seconds", 0.0) or 0.0)
+        model = str(getattr(estimate, "model", "") or "").strip()
+        cost_label = (
+            "API cost · $0.0000 (cached)"
+            if calls == 0 and cost == 0
+            else f"API cost · ${cost:.4f}"
+        )
+        detail = f"{calls} AI {'call' if calls == 1 else 'calls'} · {elapsed:.1f}s"
+        if model:
+            detail += f" · {model}"
+        sections.append(
+            _section("AI usage", [_decorated("DESCRIPTION", cost_label, bottom_label=detail)])
+        )
     fallback = (
         f"{estimate.project_name}: total {total_text}; development "
         f"{dev_text}; supporting {supp_text}."
@@ -239,4 +256,4 @@ def estimate_card(
     is_doc = filename.lower().endswith(".docx")
     ready_label = "document" if is_doc else "sheet"
     subtitle = f"Estimate ready · {ready_label} ready to download" if download_url else "Estimate ready"
-    return _message("Estimator · Estimate complete", subtitle, sections, fallback)
+    return _message("Ira · Estimate complete", subtitle, sections, fallback)

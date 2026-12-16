@@ -207,10 +207,11 @@ def test_daily_limit_is_answered_immediately(chat, monkeypatch):
 
 def test_greeting_gets_the_welcome_card_without_a_job(chat):
     card = _receive(_event(text="hi"))
-    assert "Welcome to Estimator" in _text(card)
+    assert "Welcome to Ira" in _text(card)
     with chat.db._sessions() as session:
         assert session.query(chat.db.EstimationJob).count() == 0
     assert is_simple_greeting({"message": {"text": "@Estimator hello"}})
+    assert is_simple_greeting({"message": {"text": "@Ira hello"}})
 
 
 def test_unverified_or_unauthorized_requests_are_refused(chat, monkeypatch):
@@ -228,3 +229,51 @@ def test_unverified_or_unauthorized_requests_are_refused(chat, monkeypatch):
 def test_chat_without_a_database_explains_the_problem(chat, monkeypatch):
     monkeypatch.setattr(main.database, "available", lambda: False)
     assert "database is not configured" in _text(_receive(_event()))
+
+
+def test_google_sheet_link_with_drive_preview_is_not_duplicated(chat, monkeypatch):
+    calls = []
+
+    def fake_fetch(file_id):
+        calls.append(file_id)
+        return ("Plan.xlsx", SHEET, True)
+
+    monkeypatch.setattr(main, "fetch_google_link", fake_fetch)
+    event = _event(
+        text="https://docs.google.com/spreadsheets/d/sheet123/edit?gid=0#gid=0",
+        attachment={"contentName": "Plan", "driveDataRef": {"driveFileId": "sheet123"}},
+    )
+    _receive(event)
+    _work(chat)
+    assert calls == ["sheet123"]
+    assert "Completed sheet" in _text(chat.updates[0])
+
+
+def test_ai_usage_section_respects_show_ai_cost_in_card_setting(monkeypatch):
+    from estimation_bot.chat_cards import estimate_card
+    from estimation_bot.models import Estimate
+
+    estimate = Estimate(
+        project_name="Demo",
+        source="requirements",
+        technologies={"React": "web"},
+        lines=[],
+        development_by_technology={"React": 20},
+        development_hours=20,
+        supporting={"qa": 3},
+        grand_total_hours=23,
+        model="google/gemini-3.5-flash-lite",
+        ai_calls=2,
+        ai_cost_usd=0.0126,
+        elapsed_seconds=8.1,
+    )
+
+    monkeypatch.setattr("estimation_bot.chat_cards.settings.show_ai_cost_in_card", True)
+    shown = _text(estimate_card(estimate))
+    assert "AI usage" in shown
+    assert "API cost · $0.0126" in shown
+    assert "2 AI calls · 8.1s · google/gemini-3.5-flash-lite" in shown
+
+    monkeypatch.setattr("estimation_bot.chat_cards.settings.show_ai_cost_in_card", False)
+    hidden = _text(estimate_card(estimate))
+    assert "AI usage" not in hidden
