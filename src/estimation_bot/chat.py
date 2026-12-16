@@ -122,9 +122,9 @@ def is_simple_greeting(event: dict) -> bool:
     text = str(message.get("argumentText") or message.get("text") or "")
     text = re.sub(r"<users/[^>]+>", " ", text, flags=re.IGNORECASE)
     words = re.sub(r"[^\w]+", " ", text.casefold()).split()
-    while words and words[0] in {"estimator", "bot"}:
+    while words and words[0] in {"estimator", "bot", "ira"}:
         words.pop(0)
-    while words and words[-1] in {"estimator", "bot", "there"}:
+    while words and words[-1] in {"estimator", "bot", "ira", "there"}:
         words.pop()
     return " ".join(words) in _GREETINGS
 

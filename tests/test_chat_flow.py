@@ -207,10 +207,11 @@ def test_daily_limit_is_answered_immediately(chat, monkeypatch):
 
 def test_greeting_gets_the_welcome_card_without_a_job(chat):
     card = _receive(_event(text="hi"))
-    assert "Welcome to Estimator" in _text(card)
+    assert "Welcome to Ira" in _text(card)
     with chat.db._sessions() as session:
         assert session.query(chat.db.EstimationJob).count() == 0
     assert is_simple_greeting({"message": {"text": "@Estimator hello"}})
+    assert is_simple_greeting({"message": {"text": "@Ira hello"}})
 
 
 def test_unverified_or_unauthorized_requests_are_refused(chat, monkeypatch):

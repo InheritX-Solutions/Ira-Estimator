@@ -200,7 +200,7 @@ def download_google_file(file_id: str) -> tuple[str, bytes, str]:
         if status in {403, 404}:
             raise ValueError(
                 "Could not access the linked Google Doc or Sheet. "
-                "Make sure it is shared with the Estimator service account."
+                "Make sure it is shared with the Ira service account."
             ) from exc
         from .chat import GoogleChatError
 
