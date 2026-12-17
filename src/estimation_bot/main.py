@@ -38,11 +38,17 @@ from .chat import (
     update_chat_message_cards,
     validate_event_token,
 )
-from .chat_cards import error_card, estimate_card, processing_card, welcome_card
+from .chat_cards import error_card, estimate_card, processing_card, space_files_card, welcome_card
 from .config import settings
 from .documents import extract, fetch_google_link, google_links
 from .engine import Outcome, estimate_input, estimate_requirements
 from .models import Estimate
+from .space_discovery import (
+    compute_requirements_hash,
+    discover_space_documents,
+    get_drive_version,
+    is_discovery_trigger,
+)
 
 CLEANUP_INTERVAL_SECONDS = 60 * 60
 IDLE_POLL_SECONDS = 5
@@ -289,6 +295,44 @@ def _requester(event: dict) -> dict:
     return event.get("user") or (event.get("message") or {}).get("sender") or {}
 
 
+def _action_info(event: dict) -> tuple[str, dict[str, str]]:
+    action = event.get("action") or {}
+    common = event.get("common") or {}
+    fn = str(action.get("actionMethodName") or common.get("invokedFunction") or "")
+    raw_params = action.get("parameters") or common.get("parameters") or []
+    params: dict[str, str] = {}
+    if isinstance(raw_params, list):
+        for item in raw_params:
+            if isinstance(item, dict) and item.get("key"):
+                params[str(item["key"])] = str(item.get("value") or "")
+    elif isinstance(raw_params, dict):
+        for k, v in raw_params.items():
+            if isinstance(v, dict) and "stringInputs" in v:
+                vals = (v.get("stringInputs") or {}).get("value") or []
+                params[str(k)] = str(vals[0]) if vals else ""
+            else:
+                params[str(k)] = str(v or "")
+    return fn, params
+
+
+def _safe_space_upsert(space: dict, *, is_member: bool) -> None:
+    space_name = str(space.get("name") or "")
+    if not space_name or not database.available():
+        return
+    try:
+        if is_member:
+            database.upsert_chat_space(
+                space_name,
+                display_name=str(space.get("displayName") or ""),
+                space_type=str(space.get("type") or "SPACE"),
+                is_member=True,
+            )
+        else:
+            database.mark_space_removed(space_name)
+    except (RuntimeError, SQLAlchemyError) as exc:
+        log.warning("Space state update failed space=%s error_type=%s", space_name, type(exc).__name__)
+
+
 @app.post("/chat")
 async def google_chat_event(event: dict, authorization: str | None = Header(default=None)):
     token = authorization.removeprefix("Bearer ") if authorization else None
@@ -297,9 +341,145 @@ async def google_chat_event(event: dict, authorization: str | None = Header(defa
     if not authorize_event(event):
         raise HTTPException(403, "Google Chat user or space is not authorized")
     kind = event.get("type")
-    if kind == "ADDED_TO_SPACE" or is_simple_greeting(event):
+    space = event.get("space") or {}
+    space_name = str(space.get("name") or "")
+    space_type = str(space.get("type") or "")
+
+    if kind == "ADDED_TO_SPACE":
+        await asyncio.to_thread(_safe_space_upsert, space, is_member=True)
         return welcome_card()
-    if kind != "MESSAGE":
+    if kind == "REMOVED_FROM_SPACE":
+        await asyncio.to_thread(_safe_space_upsert, space, is_member=False)
+        return Response(status_code=200)
+
+    if kind == "CARD_CLICKED":
+        if not settings.space_document_discovery_enabled:
+            return Response(status_code=200)
+        fn, params = _action_info(event)
+        if not space_name or params.get("space_name") != space_name:
+            return error_card(
+                "This document selection does not match the current space.",
+                str(uuid.uuid4()),
+            )
+        if not database.available() or not await asyncio.to_thread(
+            database.space_discovery_allowed, space_name
+        ):
+            return error_card(
+                "Space document discovery is currently disabled for this space.",
+                str(uuid.uuid4()),
+            )
+        if fn == "browse_space_files":
+            page = int(params.get("page") or 0) if str(params.get("page") or "").isdigit() else 0
+            result = await asyncio.to_thread(
+                discover_space_documents,
+                space_name,
+                page_token=params.get("page_token", ""),
+            )
+            card = space_files_card(
+                result["items"],
+                space_name=space_name,
+                page=page,
+                excluded_completed=result["excluded_completed"],
+                next_page_token=result["next_page_token"],
+                error=result["error"],
+            )
+            return {"actionResponse": {"type": "UPDATE_MESSAGE"}, **card}
+        if fn == "select_space_file":
+            src_kind = params.get("kind", "")
+            src_ref = params.get("ref", "")
+            src_name = params.get("name", "document")
+            valid_ref = (
+                src_kind == "attachment"
+                and src_ref.startswith(f"{space_name}/messages/")
+            ) or (src_kind == "drive" and bool(re.fullmatch(r"[\w-]+", src_ref)))
+            if not valid_ref:
+                return error_card("Invalid document selection.", str(uuid.uuid4()))
+            user = _requester(event)
+            thread_name = str(((event.get("message") or {}).get("thread") or {}).get("name", ""))
+            click_key = f"select:{space_name}:{src_kind}:{src_ref}:{uuid.uuid4().hex[:12]}"
+            reference = str(uuid.uuid5(uuid.NAMESPACE_URL, f"estimator:{click_key}"))
+            attachment = (
+                {"contentName": src_name, "attachmentDataRef": {"resourceName": src_ref}}
+                if src_kind == "attachment"
+                else {"contentName": src_name, "driveDataRef": {"driveFileId": src_ref}}
+            )
+            synthetic_event = {
+                "type": "MESSAGE",
+                "space": space,
+                "user": user,
+                "_selected_source": {
+                    "space_name": space_name,
+                    "kind": src_kind,
+                    "ref": src_ref,
+                    "name": src_name,
+                },
+                "message": {
+                    "name": click_key,
+                    "text": "",
+                    "argumentText": "",
+                    "thread": {"name": thread_name} if thread_name else {},
+                    "attachment": [attachment],
+                },
+            }
+            try:
+                status = await asyncio.to_thread(
+                    database.claim_space_document_job,
+                    space_name,
+                    src_kind,
+                    src_ref,
+                    key=click_key,
+                    payload=synthetic_event,
+                    requester_email=str(user.get("email", "")),
+                    thread_name=thread_name,
+                )
+            except (RuntimeError, SQLAlchemyError) as exc:
+                log.error("Space selection failed error_type=%s", type(exc).__name__)
+                raise HTTPException(503, "The request could not be accepted; please retry.") from exc
+            if status in {"not_found", "disabled"}:
+                return error_card(
+                    "This document is no longer available for selection in this space.",
+                    reference,
+                )
+            if status == "in_progress":
+                return {
+                    "text": f"Ira is already estimating '{src_name}'. Please wait for it to finish."
+                }
+            if status == "limited":
+                return error_card(
+                    "The daily estimate limit has been reached. Please try again tomorrow.",
+                    reference,
+                )
+            log.info("Space selection job %s reference=%s", status, reference)
+            _work_available.set()
+            return Response(status_code=200)
+        return Response(status_code=200)
+
+    if kind == "MESSAGE":
+        message = event.get("message") or {}
+        text = str(message.get("argumentText") or message.get("text") or "").strip()
+        if (
+            settings.space_document_discovery_enabled
+            and space_type == "SPACE"
+            and space_name
+            and not message.get("attachment")
+            and not google_links(text)
+            and is_discovery_trigger(text)
+        ):
+            await asyncio.to_thread(_safe_space_upsert, space, is_member=True)
+            if database.available() and await asyncio.to_thread(
+                database.space_discovery_allowed, space_name
+            ):
+                result = await asyncio.to_thread(discover_space_documents, space_name)
+                return space_files_card(
+                    result["items"],
+                    space_name=space_name,
+                    excluded_completed=result["excluded_completed"],
+                    next_page_token=result["next_page_token"],
+                    error=result["error"],
+                )
+        if is_simple_greeting(event):
+            return welcome_card()
+    else:
         return Response(status_code=200)
     message = event.get("message") or {}
     key = str(message.get("name") or "")
@@ -406,6 +586,23 @@ async def _report_failure(job: dict, message: str, reference: str) -> None:
             )
 
 
+async def _mark_selected_failed(job: dict) -> None:
+    selected = (job.get("payload") or {}).get("_selected_source")
+    if not selected or not database.available():
+        return
+    try:
+        await asyncio.to_thread(
+            database.update_space_document_result,
+            selected["space_name"],
+            selected["kind"],
+            selected["ref"],
+            filename=selected.get("name", ""),
+            status="failed",
+        )
+    except (RuntimeError, SQLAlchemyError) as db_exc:
+        log.warning("Space document failure tracking error=%s", type(db_exc).__name__)
+
+
 async def _process(job: dict) -> None:
     reference = str(uuid.uuid5(uuid.NAMESPACE_URL, f"estimator:{job['key']}"))
     if job["attempts"] > job["max_attempts"]:
@@ -413,6 +610,7 @@ async def _process(job: dict) -> None:
             job, "The estimate could not be completed. Please send the request again.", reference
         )
         await asyncio.to_thread(database.finish_job, job["id"], "failed", "attempts exhausted")
+        await _mark_selected_failed(job)
         return
     try:
         if not job["status_message"]:
@@ -448,6 +646,7 @@ async def _process(job: dict) -> None:
         message = str(exc) or "The request could not be estimated."
         await _report_failure(job, message, reference)
         await asyncio.to_thread(database.finish_job, job["id"], "failed", message)
+        await _mark_selected_failed(job)
     except (GoogleChatError, RuntimeError, SQLAlchemyError, OSError) as exc:
         log.warning(
             "Chat job will be retried reference=%s attempt=%d error_type=%s",
@@ -468,7 +667,8 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
             if link is None:
                 return estimate, "", None, ""
             return estimate, *link
-    text, workbook = await _chat_inputs(job["payload"])
+    text, workbook, primary_source = await _chat_inputs_with_source(job["payload"])
+    primary_drive_id = primary_source[1] if primary_source and primary_source[0] == "drive" else ""
     if workbook is not None and not downloads.links_available():
         needs_link = not workbook[0].lower().endswith(".docx")
         if not needs_link:
@@ -488,9 +688,63 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
             )
     if not text and workbook is None:
         raise InputError("Describe the project, or attach requirements or an estimate sheet.")
-    outcome: Outcome = await estimate_input(
-        text, workbook, recalculate=bool(RECALCULATE.search(text))
-    )
+
+    recalculate = bool(RECALCULATE.search(text))
+    req_hash = ""
+    if primary_source is not None and workbook is not None:
+        try:
+            req_hash = await asyncio.to_thread(
+                compute_requirements_hash, workbook[0], workbook[1]
+            )
+        except (ValueError, BadZipFile, InvalidFileException, OSError):
+            req_hash = ""
+
+    # If a selected Drive document had formatting/hour-only edits (same requirements_hash),
+    # refresh its Drive version and reuse the previous estimate without redundant AI calls.
+    selected = (job.get("payload") or {}).get("_selected_source")
+    if selected and req_hash and not recalculate and database.available():
+        prev_doc = await asyncio.to_thread(
+            database.get_space_document,
+            selected["space_name"],
+            selected["kind"],
+            selected["ref"],
+        )
+        if (
+            prev_doc
+            and prev_doc.get("estimate_id")
+            and prev_doc.get("requirements_hash") == req_hash
+        ):
+            saved = await asyncio.to_thread(database.load_estimate, prev_doc["estimate_id"])
+            link = await asyncio.to_thread(downloads.relink, prev_doc["estimate_id"])
+            if saved is not None and (workbook is None or link is not None):
+                prev_est = Estimate.model_validate_json(saved)
+                prev_est.notes.append(
+                    "Requirements were unchanged (formatting-only edit); reused previous estimate."
+                )
+                new_ver = (
+                    await asyncio.to_thread(get_drive_version, primary_drive_id)
+                    if primary_drive_id
+                    else ""
+                )
+                try:
+                    await asyncio.to_thread(
+                        database.update_space_document_result,
+                        selected["space_name"],
+                        selected["kind"],
+                        selected["ref"],
+                        filename=prev_doc["filename"],
+                        status="completed",
+                        estimate_id=prev_doc["estimate_id"],
+                        drive_version=new_ver,
+                        requirements_hash=req_hash,
+                    )
+                except (RuntimeError, SQLAlchemyError):
+                    pass
+                if link is None:
+                    return prev_est, "", None, ""
+                return prev_est, *link
+
+    outcome: Outcome = await estimate_input(text, workbook, recalculate=recalculate)
     estimate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"estimator:{job['key']}:estimate"))
     url, expires, row = "", None, None
     if outcome.workbook is not None:
@@ -514,17 +768,55 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
         row,
     )
     job["estimate_id"] = estimate_id
+
+    # Non-blocking space document tracking for both direct and selected estimations.
+    space_name = str(job.get("space_name") or "")
+    if (
+        settings.space_document_discovery_enabled
+        and space_name
+        and primary_source is not None
+        and database.available()
+    ):
+        try:
+            post_version = (
+                await asyncio.to_thread(get_drive_version, primary_drive_id)
+                if primary_drive_id
+                else ""
+            )
+            await asyncio.to_thread(
+                database.update_space_document_result,
+                space_name,
+                primary_source[0],
+                primary_source[1],
+                filename=primary_source[2],
+                status="completed",
+                estimate_id=estimate_id,
+                drive_version=post_version,
+                requirements_hash=req_hash,
+            )
+        except (RuntimeError, SQLAlchemyError) as exc:
+            log.warning("Space document tracking failed error_type=%s", type(exc).__name__)
+
     return outcome.estimate, url, expires, outcome.filename
 
 
 async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
     """Message text, attached files and linked Google files of one Chat message."""
+    text, primary, _ = await _chat_inputs_with_source(event)
+    return text, primary
+
+
+async def _chat_inputs_with_source(
+    event: dict,
+) -> tuple[str, tuple[str, bytes] | None, tuple[str, str, str] | None]:
+    """Message text, primary fillable file, and primary source (kind, ref, name)."""
     message = event.get("message") or {}
     attachments = message.get("attachment") or []
     if len(attachments) > 5:
         raise InputError("Send no more than five files per request.")
     text = str(message.get("argumentText") or message.get("text") or "").strip()
     files: list[tuple[str, bytes]] = []
+    source_by_item: dict[int, tuple[str, str, str]] = {}
     seen_drive_ids: dict[str, str] = {}
     limit = settings.max_upload_mb * 1024 * 1024
     for attachment in attachments:
@@ -533,8 +825,11 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         drive_ref = attachment.get("driveDataRef") or {}
         if Path(name).suffix.lower() not in SUPPORTED_FILES and not drive_ref:
             raise InputError(f"Unsupported file type: {Path(name).suffix or name}")
+        attached_source: tuple[str, str, str] | None = None
         if data_ref.get("resourceName"):
-            data = await asyncio.to_thread(download_chat_attachment, data_ref["resourceName"])
+            res_name = str(data_ref["resourceName"])
+            data = await asyncio.to_thread(download_chat_attachment, res_name)
+            attached_source = ("attachment", res_name, str(name))
         elif drive_ref.get("driveFileId"):
             drive_id = str(drive_ref["driveFileId"])
             name, data, is_sheet = await asyncio.to_thread(fetch_google_link, drive_id)
@@ -544,11 +839,15 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
                 else name + ".txt"
             )
             seen_drive_ids[drive_id] = name
+            attached_source = ("drive", drive_id, str(name))
         else:
             raise InputError(f"Could not read the attached file '{name}'.")
         if len(data) > limit:
             raise InputError(f"'{name}' exceeds the {settings.max_upload_mb} MB limit.")
-        files.append((name, data))
+        item = (name, data)
+        files.append(item)
+        if attached_source is not None:
+            source_by_item[id(item)] = attached_source
     try:
         for url, file_id in google_links(text):
             if file_id in seen_drive_ids:
@@ -562,7 +861,9 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
             )
             seen_drive_ids[file_id] = kept_name
             text = text.replace(url, f"[Linked document: {kept_name}]")
-            files.append((kept_name, data))
+            item = (kept_name, data)
+            files.append(item)
+            source_by_item[id(item)] = ("drive", file_id, str(kept_name))
     except ValueError as exc:
         raise InputError(str(exc)) from exc
     workbooks = [item for item in files if item[0].lower().endswith(".xlsx")]
@@ -570,6 +871,9 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
         raise InputError("Send one Excel estimate sheet per request.")
     docx_files = [item for item in files if item[0].lower().endswith(".docx")]
     primary = workbooks[0] if workbooks else (docx_files[0] if docx_files else None)
+    primary_source = source_by_item.get(id(primary)) if primary is not None else None
+    if primary_source is None and len(files) == 1:
+        primary_source = source_by_item.get(id(files[0]))
     parts = [text]
     for name, data in files:
         if primary is not None and (name, data) == primary:
@@ -579,4 +883,4 @@ async def _chat_inputs(event: dict) -> tuple[str, tuple[str, bytes] | None]:
                 parts.append(f"[{name}]\n{await extract(name, data)}")
             except ValueError as exc:
                 raise InputError(f"'{name}' could not be read: {exc}") from exc
-    return "\n\n".join(part for part in parts if part), primary
+    return "\n\n".join(part for part in parts if part), primary, primary_source

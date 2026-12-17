@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -40,6 +41,15 @@ REQUIRED_SCHEMA = {
     "workbook_downloads": {"token_hash", "estimate_id", "content", "expires_at", "requester_email"},
     "estimation_jobs": {"idempotency_key", "state", "attempts", "lease_expires_at", "payload_json"},
     "usage_counters": {"usage_date", "scope", "request_count"},
+    "chat_spaces": {"space_name", "is_member", "discovery_enabled"},
+    "space_documents": {
+        "space_name",
+        "source_kind",
+        "source_ref",
+        "status",
+        "drive_version",
+        "requirements_hash",
+    },
 }
 
 
@@ -111,6 +121,42 @@ class UsageCounter(Base):
     usage_date: Mapped[str] = mapped_column(String(10), primary_key=True)
     scope: Mapped[str] = mapped_column(String(330), primary_key=True)
     request_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class ChatSpace(Base):
+    """Registered Google Chat spaces and membership state (no credentials stored)."""
+
+    __tablename__ = "chat_spaces"
+    space_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    space_type: Mapped[str] = mapped_column(String(32), default="SPACE", nullable=False)
+    is_member: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    discovery_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class SpaceDocument(Base):
+    """Per-space discovered documents and their estimation state."""
+
+    __tablename__ = "space_documents"
+    space_name: Mapped[str] = mapped_column(
+        ForeignKey("chat_spaces.space_name", ondelete="CASCADE"), primary_key=True
+    )
+    source_kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    source_ref: Mapped[str] = mapped_column(String(255), primary_key=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    message_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="discovered", nullable=False)
+    active_job_id: Mapped[str | None] = mapped_column(String(36))
+    estimate_id: Mapped[str | None] = mapped_column(
+        ForeignKey("estimations.id", ondelete="SET NULL")
+    )
+    drive_version: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    requirements_hash: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 # --------------------------------------------------------------------------- lifecycle
@@ -439,3 +485,246 @@ def delete_expired_downloads(now: datetime) -> int:
 
 def _as_utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+# --------------------------------------------------------------------------- spaces
+
+
+def upsert_chat_space(
+    space_name: str,
+    *,
+    display_name: str = "",
+    space_type: str = "SPACE",
+    is_member: bool = True,
+) -> None:
+    if not space_name or _sessions is None:
+        return
+    now = _now()
+    with _sessions.begin() as session:
+        space = session.get(ChatSpace, space_name)
+        if space is None:
+            session.add(
+                ChatSpace(
+                    space_name=space_name[:128],
+                    display_name=display_name[:255],
+                    space_type=space_type[:32] or "SPACE",
+                    is_member=is_member,
+                    discovery_enabled=True,
+                    added_at=now,
+                    removed_at=None if is_member else now,
+                    updated_at=now,
+                )
+            )
+            return
+        if display_name:
+            space.display_name = display_name[:255]
+        if space_type:
+            space.space_type = space_type[:32]
+        space.is_member = is_member
+        space.removed_at = None if is_member else now
+        space.updated_at = now
+
+
+def mark_space_removed(space_name: str) -> None:
+    if not space_name or _sessions is None:
+        return
+    now = _now()
+    with _sessions.begin() as session:
+        space = session.get(ChatSpace, space_name)
+        if space is not None:
+            space.is_member = False
+            space.removed_at = now
+            space.updated_at = now
+
+
+def space_discovery_allowed(space_name: str) -> bool:
+    if not space_name or _sessions is None:
+        return False
+    with _sessions() as session:
+        space = session.get(ChatSpace, space_name)
+        if space is None:
+            return True
+        return bool(space.is_member and space.discovery_enabled)
+
+
+def _ensure_space_in_session(session, space_name: str, now: datetime) -> ChatSpace:
+    space = session.get(ChatSpace, space_name)
+    if space is None:
+        space = ChatSpace(
+            space_name=space_name[:128],
+            display_name="",
+            space_type="SPACE",
+            is_member=True,
+            discovery_enabled=True,
+            added_at=now,
+            updated_at=now,
+        )
+        session.add(space)
+    return space
+
+
+def record_discovered_documents(space_name: str, items: list[dict]) -> None:
+    if not space_name or not items or _sessions is None:
+        return
+    now = _now()
+    with _sessions.begin() as session:
+        _ensure_space_in_session(session, space_name, now)
+        for item in items:
+            kind = str(item["kind"])[:16]
+            ref = str(item["ref"])[:255]
+            existing = session.get(SpaceDocument, (space_name, kind, ref))
+            if existing is None:
+                session.add(
+                    SpaceDocument(
+                        space_name=space_name[:128],
+                        source_kind=kind,
+                        source_ref=ref,
+                        filename=str(item.get("name") or "document")[:255],
+                        message_name=str(item.get("message_name") or "")[:255],
+                        status="discovered",
+                        discovered_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                if item.get("name"):
+                    existing.filename = str(item["name"])[:255]
+                if item.get("message_name"):
+                    existing.message_name = str(item["message_name"])[:255]
+
+
+def _space_doc_dict(doc: SpaceDocument) -> dict:
+    return {
+        "space_name": doc.space_name,
+        "source_kind": doc.source_kind,
+        "source_ref": doc.source_ref,
+        "filename": doc.filename,
+        "message_name": doc.message_name,
+        "status": doc.status,
+        "active_job_id": doc.active_job_id,
+        "estimate_id": doc.estimate_id,
+        "drive_version": doc.drive_version,
+        "requirements_hash": doc.requirements_hash,
+        "updated_at": doc.updated_at,
+    }
+
+
+def list_space_documents_map(space_name: str) -> dict[tuple[str, str], dict]:
+    if not space_name or _sessions is None:
+        return {}
+    with _sessions() as session:
+        rows = session.scalars(
+            select(SpaceDocument).where(SpaceDocument.space_name == space_name)
+        ).all()
+        return {(row.source_kind, row.source_ref): _space_doc_dict(row) for row in rows}
+
+
+def get_space_document(space_name: str, source_kind: str, source_ref: str) -> dict | None:
+    if not space_name or _sessions is None:
+        return None
+    with _sessions() as session:
+        row = session.get(SpaceDocument, (space_name, source_kind, source_ref))
+        return _space_doc_dict(row) if row is not None else None
+
+
+STALE_IN_PROGRESS_SECONDS = 15 * 60
+
+
+def claim_space_document_job(
+    space_name: str,
+    source_kind: str,
+    source_ref: str,
+    *,
+    key: str,
+    payload: dict,
+    requester_email: str,
+    thread_name: str,
+) -> str:
+    """Atomically lock a discovered space document and enqueue its estimation job.
+
+    Returns 'created', 'in_progress', 'limited', 'not_found', or 'disabled'.
+    """
+    sessions = _require()
+    now = _now()
+    stale_cutoff = now - timedelta(seconds=STALE_IN_PROGRESS_SECONDS)
+    with sessions.begin() as session:
+        space = session.get(ChatSpace, space_name)
+        if space is not None and (not space.is_member or not space.discovery_enabled):
+            return "disabled"
+        doc = session.get(SpaceDocument, (space_name, source_kind, source_ref))
+        if doc is None:
+            return "not_found"
+        if doc.status == "in_progress":
+            job = session.get(EstimationJob, doc.active_job_id) if doc.active_job_id else None
+            job_active = (
+                job is not None
+                and job.state in {"queued", "processing"}
+                and _as_utc(doc.updated_at) > stale_cutoff
+            )
+            if job_active:
+                return "in_progress"
+        if not _usage_allowed(session, requester_email, now):
+            return "limited"
+        job_id = str(uuid.uuid4())
+        session.add(
+            EstimationJob(
+                id=job_id,
+                idempotency_key=key,
+                state="queued",
+                payload_json=json.dumps(payload),
+                requester_email=requester_email.casefold(),
+                space_name=space_name,
+                thread_name=thread_name,
+            )
+        )
+        doc.status = "in_progress"
+        doc.active_job_id = job_id
+        doc.updated_at = now
+        return "created"
+
+
+def update_space_document_result(
+    space_name: str,
+    source_kind: str,
+    source_ref: str,
+    *,
+    filename: str,
+    status: str,
+    estimate_id: str | None = None,
+    drive_version: str = "",
+    requirements_hash: str = "",
+) -> None:
+    if not space_name or not source_ref or _sessions is None:
+        return
+    now = _now()
+    with _sessions.begin() as session:
+        _ensure_space_in_session(session, space_name, now)
+        doc = session.get(SpaceDocument, (space_name, source_kind, source_ref))
+        if doc is None:
+            session.add(
+                SpaceDocument(
+                    space_name=space_name[:128],
+                    source_kind=source_kind[:16],
+                    source_ref=source_ref[:255],
+                    filename=filename[:255],
+                    status=status,
+                    active_job_id=None,
+                    estimate_id=estimate_id,
+                    drive_version=drive_version[:64],
+                    requirements_hash=requirements_hash[:64],
+                    discovered_at=now,
+                    updated_at=now,
+                )
+            )
+            return
+        if filename:
+            doc.filename = filename[:255]
+        doc.status = status
+        doc.active_job_id = None
+        if estimate_id is not None:
+            doc.estimate_id = estimate_id
+        if drive_version:
+            doc.drive_version = drive_version[:64]
+        if requirements_hash:
+            doc.requirements_hash = requirements_hash[:64]
+        doc.updated_at = now

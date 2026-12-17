@@ -257,3 +257,180 @@ def estimate_card(
     ready_label = "document" if is_doc else "sheet"
     subtitle = f"Estimate ready · {ready_label} ready to download" if download_url else "Estimate ready"
     return _message("Ira · Estimate complete", subtitle, sections, fallback)
+
+
+SPACE_PAGE_SIZE = 5
+
+
+def space_files_card(
+    items: list[dict],
+    *,
+    space_name: str,
+    page: int = 0,
+    excluded_completed: int = 0,
+    next_page_token: str = "",
+    error: str = "",
+) -> dict:
+    """Interactive paginated picker listing unestimated documents in a Google Chat Space."""
+    intro = "Hey, I am Ira! Let me know which document or sheet you would like to calculate the estimation for."
+    if error == "permission_denied":
+        body = (
+            "Space history discovery isn't enabled for this workspace yet (requires one-time "
+            "Google Workspace administrator approval). You can still attach a file or paste a "
+            "Google Docs/Sheets link directly in your message."
+        )
+        return _message(
+            "Ira · Space documents",
+            "Admin approval needed for history",
+            [_section("Available documents", [_paragraph(intro), _paragraph(body)])],
+            f"{intro} {body}",
+        )
+    if error:
+        body = (
+            "I couldn't load the space document history right now. You can still attach a file "
+            "or paste a Google Docs/Sheets link directly."
+        )
+        return _message(
+            "Ira · Space documents",
+            "History temporarily unavailable",
+            [_section("Available documents", [_paragraph(intro), _paragraph(body)])],
+            f"{intro} {body}",
+        )
+
+    if not items:
+        if excluded_completed > 0:
+            body = (
+                f"All {excluded_completed} supported document(s) found in this space have already "
+                "been estimated. Share a new document, update an existing one, or attach/link it "
+                "with 'recalculate' to re-estimate."
+            )
+            subtitle = "All discovered documents estimated"
+        else:
+            body = (
+                "I didn't find any supported documents, spreadsheets, or links in this space yet. "
+                "Attach a file (.xlsx, .docx, .pdf, .md, .csv) or paste a Google Docs/Sheets link "
+                "anytime to get started."
+            )
+            subtitle = "No supported documents found"
+        widgets = [_paragraph(intro), _paragraph(body)]
+        if next_page_token:
+            widgets.append(
+                {
+                    "buttonList": {
+                        "buttons": [
+                            {
+                                "text": "Load older messages",
+                                "onClick": {
+                                    "action": {
+                                        "function": "browse_space_files",
+                                        "parameters": [
+                                            {"key": "space_name", "value": space_name},
+                                            {"key": "page", "value": "0"},
+                                            {"key": "page_token", "value": next_page_token},
+                                        ],
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+        return _message(
+            "Ira · Space documents",
+            subtitle,
+            [_section("Available documents", widgets)],
+            f"{intro} {body}",
+        )
+
+    total_pages = max(1, (len(items) + SPACE_PAGE_SIZE - 1) // SPACE_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * SPACE_PAGE_SIZE
+    slice_items = items[start : start + SPACE_PAGE_SIZE]
+
+    widgets: list[dict] = [_paragraph(intro)]
+    for item in slice_items:
+        label = str(item.get("name") or "Document")[:80]
+        kind_tag = "Google Drive" if item.get("kind") == "drive" else "Chat attachment"
+        if item.get("updated"):
+            kind_tag += " · Updated"
+        widgets.append(_decorated("DESCRIPTION", label, bottom_label=kind_tag))
+        widgets.append(
+            {
+                "buttonList": {
+                    "buttons": [
+                        {
+                            "text": f"Estimate · {label[:32]}",
+                            "onClick": {
+                                "action": {
+                                    "function": "select_space_file",
+                                    "parameters": [
+                                        {"key": "space_name", "value": space_name},
+                                        {"key": "kind", "value": str(item["kind"])},
+                                        {"key": "ref", "value": str(item["ref"])},
+                                        {"key": "name", "value": label},
+                                    ],
+                                }
+                            },
+                        }
+                    ]
+                }
+            }
+        )
+
+    nav_buttons: list[dict] = []
+    if page > 0:
+        nav_buttons.append(
+            {
+                "text": "Previous",
+                "onClick": {
+                    "action": {
+                        "function": "browse_space_files",
+                        "parameters": [
+                            {"key": "space_name", "value": space_name},
+                            {"key": "page", "value": str(page - 1)},
+                        ],
+                    }
+                },
+            }
+        )
+    if page + 1 < total_pages:
+        nav_buttons.append(
+            {
+                "text": "Next",
+                "onClick": {
+                    "action": {
+                        "function": "browse_space_files",
+                        "parameters": [
+                            {"key": "space_name", "value": space_name},
+                            {"key": "page", "value": str(page + 1)},
+                        ],
+                    }
+                },
+            }
+        )
+    elif next_page_token:
+        nav_buttons.append(
+            {
+                "text": "Load older",
+                "onClick": {
+                    "action": {
+                        "function": "browse_space_files",
+                        "parameters": [
+                            {"key": "space_name", "value": space_name},
+                            {"key": "page", "value": "0"},
+                            {"key": "page_token", "value": next_page_token},
+                        ],
+                    }
+                },
+            }
+        )
+    if nav_buttons:
+        widgets.append({"buttonList": {"buttons": nav_buttons}})
+
+    subtitle = f"Page {page + 1} of {total_pages} · {len(items)} available"
+    return _message(
+        "Ira · Space documents",
+        subtitle,
+        [_section("Select a document or sheet", widgets)],
+        f"{intro} ({len(items)} available)",
+    )

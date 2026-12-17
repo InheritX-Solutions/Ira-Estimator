@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     allowed_chat_spaces: str = ""
     max_upload_mb: int = 20
     show_ai_cost_in_card: bool = False
+    space_document_discovery_enabled: bool = False
 
     @model_validator(mode="after")
     def assemble_database_url(self):
