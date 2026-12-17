@@ -37,7 +37,7 @@ from .analyzer import (
     output_token_cap,
     require_ai_configuration,
 )
-from .ballpark_estimator import BallparkFillPlan, fill_ballpark, to_range
+from .ballpark_estimator import BallparkFillPlan, fill_ballpark, format_range, to_range
 from .ballpark_layout import BallparkLayoutError, parse_ballpark
 from .config import settings
 from .documents import validate_office_archive
@@ -395,6 +395,8 @@ class Outcome:
     filename: str = ""
     verified: bool = True
     cache: str = "none"
+    cell_writes: dict[tuple[str, str], float | int | str] = field(default_factory=dict)
+    doc_slots: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def _productivity(
@@ -623,6 +625,7 @@ async def estimate_sheet(
         filename=f"{Path(filename).stem or 'estimate'}-completed.xlsx",
         verified=filled.verified,
         cache=estimates.cache,
+        cell_writes=filled.cell_writes,
     )
 
 
@@ -817,12 +820,19 @@ async def estimate_ballpark(
         started=started,
         ranges=effort_ranges,
     )
+    doc_slots = [
+        (slot.section, slot.label, format_range(*ranges[slot.paragraph_index]))
+        for slot in layout.slots
+        if slot.paragraph_index in ranges
+        and (recalculate or slot.existing_range is None or slot.section == "total")
+    ]
     return Outcome(
         estimate=estimate,
         workbook=filled_bytes,
         filename=f"{Path(filename).stem or 'estimate'}-completed.docx",
         verified=True,
         cache=estimates.cache,
+        doc_slots=doc_slots,
     )
 
 

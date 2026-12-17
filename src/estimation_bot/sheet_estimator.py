@@ -43,6 +43,7 @@ class FillResult:
     grand_total: float
     verified: bool
     notes: list[str]
+    cell_writes: dict[tuple[str, str], float | int | str] = field(default_factory=dict)
 
 
 def supporting_rows_to_estimate(layouts: list[SheetLayout], recalculate: bool) -> list[str]:
@@ -55,12 +56,15 @@ def supporting_rows_to_estimate(layouts: list[SheetLayout], recalculate: bool) -
     return kinds
 
 
-def _clear_numbers(ws, columns: list[OutputColumn], first_row: int, last_row: int) -> None:
+def _clear_numbers(ws, columns: list[OutputColumn], first_row: int, last_row: int) -> list[str]:
+    cleared: list[str] = []
     for row in range(first_row, last_row + 1):
         for column in columns:
             cell = ws.cell(row, column.index)
             if not _is_formula(cell) and _number(cell.value) is not None:
                 cell.value = None
+                cleared.append(cell.coordinate)
+    return cleared
 
 
 def _sum_formulas(evaluator: SheetEvaluator, cells: list[str], ws) -> float:
@@ -76,6 +80,7 @@ class _Sheet:
         self.plan = plan
         self.used_kinds = used_kinds
         self.written: dict[str, float] = {}
+        self.cleared: list[str] = []
         self.notes: list[str] = []
         self.lines: list[EstimateLine] = []
         self.verified = True
@@ -117,7 +122,9 @@ class _Sheet:
                 unit_hours = {self.label_by_col[col]: value for col, value in unit.existing.items()}
             else:
                 if unit.existing:
-                    _clear_numbers(self.ws, self.output_columns, unit.first_row, unit.last_row)
+                    self.cleared.extend(
+                        _clear_numbers(self.ws, self.output_columns, unit.first_row, unit.last_row)
+                    )
                 proposed = plan.hours.get(unit.id, {})
                 for column in layout.columns:
                     value = float(proposed.get(column.label, 0))
@@ -176,7 +183,9 @@ class _Sheet:
                 continue  # Already placed on an earlier sheet of this workbook.
             self.used_kinds.add(kind)
             if row.existing:
-                _clear_numbers(self.ws, self.output_columns, row.row, row.row)
+                self.cleared.extend(
+                    _clear_numbers(self.ws, self.output_columns, row.row, row.row)
+                )
             planned = self.plan.supporting.get(kind, {})
             values = {
                 column.index: float(planned.get(column.label, 0))
@@ -300,6 +309,7 @@ def fill_workbook(workbook, layouts: list[SheetLayout], plan: FillPlan) -> FillR
     formulas = _formula_cells(workbook)
     merges = _merges(workbook)
     writes: dict[str, dict[str, float]] = {}
+    cell_writes: dict[tuple[str, str], float | int | str] = {}
     lines: list[EstimateLine] = []
     notes: list[str] = []
     development: dict[str, float] = defaultdict(float)
@@ -311,6 +321,11 @@ def fill_workbook(workbook, layouts: list[SheetLayout], plan: FillPlan) -> FillR
         sheet = _Sheet(workbook.worksheets[layout.sheet_index], layout, plan, used_kinds)
         grand_total += sheet.fill()
         writes[sheet.ws.title] = sheet.written
+        for coord in sheet.cleared:
+            if coord not in sheet.written:
+                cell_writes[(sheet.ws.title, coord)] = ""
+        for coord, value in sheet.written.items():
+            cell_writes[(sheet.ws.title, coord)] = whole(value)
         lines += sheet.lines
         notes += sheet.notes
         for label, value in sheet.development.items():
@@ -335,4 +350,5 @@ def fill_workbook(workbook, layouts: list[SheetLayout], plan: FillPlan) -> FillR
         grand_total=grand_total,
         verified=verified,
         notes=notes,
+        cell_writes=cell_writes,
     )

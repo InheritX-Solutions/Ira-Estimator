@@ -157,6 +157,7 @@ def estimate_card(
     download_url: str = "",
     download_expiry: str = "",
     filename: str = "",
+    view_url: str = "",
 ) -> dict:
     support_total = sum(estimate.supporting.values())
     ranges = getattr(estimate, "ranges", None)
@@ -186,6 +187,21 @@ def estimate_card(
         is_doc = filename.lower().endswith(".docx")
         section_title = "Completed document" if is_doc else "Completed sheet"
         button_text = "Download completed document" if is_doc else "Download completed sheet"
+        view_text = "View document" if is_doc else "View sheet"
+        effective_view = view_url or str(getattr(estimate, "view_url", "") or "")
+        buttons = [
+            {
+                "text": button_text,
+                "onClick": {"openLink": {"url": download_url}},
+            }
+        ]
+        if effective_view:
+            buttons.append(
+                {
+                    "text": view_text,
+                    "onClick": {"openLink": {"url": effective_view}},
+                }
+            )
         sections.append(
             _section(
                 section_title,
@@ -195,16 +211,7 @@ def estimate_card(
                         filename[:160] or section_title,
                         bottom_label=f"Link expires {download_expiry}" if download_expiry else "",
                     ),
-                    {
-                        "buttonList": {
-                            "buttons": [
-                                {
-                                    "text": button_text,
-                                    "onClick": {"openLink": {"url": download_url}},
-                                }
-                            ]
-                        }
-                    },
+                    {"buttonList": {"buttons": buttons}},
                 ],
             )
         )
