@@ -42,7 +42,9 @@ from .chat_cards import error_card, estimate_card, processing_card, space_files_
 from .config import settings
 from .documents import extract, fetch_google_link, google_links
 from .engine import Outcome, estimate_input, estimate_requirements
+from .google_writers import update_google_doc_efforts, update_google_sheet
 from .models import Estimate
+from .preview import render_preview_html
 from .space_discovery import (
     compute_requirements_hash,
     discover_space_documents,
@@ -282,6 +284,39 @@ async def download_workbook(token: str):
         media_type=downloads.media_type(found["filename"]),
         headers={
             "Content-Disposition": downloads.content_disposition(found["filename"]),
+            "Cache-Control": "no-store, private",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
+    )
+
+
+@app.get("/view/{token}", include_in_schema=False)
+async def view_workbook(token: str):
+    if not downloads.TOKEN_PATTERN.fullmatch(token):
+        return _not_found()
+    try:
+        found = await asyncio.to_thread(
+            database.find_download, downloads.token_hash(token), datetime.now(UTC)
+        )
+    except (RuntimeError, SQLAlchemyError) as exc:
+        log.error("Preview lookup failed error_type=%s", type(exc).__name__)
+        return _page(503, "Temporarily unavailable", "Please try again in a few minutes.")
+    if found is None:
+        return _not_found()
+    try:
+        content = await asyncio.to_thread(database.read_download, found["id"])
+        html = await asyncio.to_thread(
+            render_preview_html,
+            found["filename"],
+            content,
+            download_href=f"{downloads.DOWNLOAD_PATH}{token}",
+        )
+    except (LookupError, ValueError, BadZipFile, InvalidFileException):
+        return _not_found()
+    return HTMLResponse(
+        html,
+        headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
             "Cache-Control": "no-store, private",
             "X-Robots-Tag": "noindex, nofollow",
         },
@@ -625,11 +660,13 @@ async def _process(job: dict) -> None:
             job["status_message"] = str(posted.get("name", ""))
             await asyncio.to_thread(database.set_status_message, job["id"], job["status_message"])
         estimate, download_url, expires, filename = await _estimate_for(job)
+        view_url = estimate.view_url or downloads.view_url_for(download_url)
         card = estimate_card(
             estimate,
             download_url=download_url,
             download_expiry=downloads.format_expiry(expires) if expires else "",
             filename=filename,
+            view_url=view_url,
         )
         await _show(job, card, "result")
         await asyncio.to_thread(database.set_delivery_status, job["estimate_id"], "completed")
@@ -751,6 +788,27 @@ async def _estimate_for(job: dict) -> tuple[Estimate, str, datetime | None, str]
         url, expires, row = downloads.new_download(
             outcome.filename, outcome.workbook, job["requester_email"]
         )
+        if primary_drive_id:
+            if outcome.filename.lower().endswith(".xlsx"):
+                ok, warning = await asyncio.to_thread(
+                    update_google_sheet, primary_drive_id, outcome.cell_writes
+                )
+                if ok:
+                    outcome.estimate.view_url = (
+                        f"https://docs.google.com/spreadsheets/d/{primary_drive_id}/edit"
+                    )
+                elif warning:
+                    outcome.estimate.notes.append(warning)
+            elif outcome.filename.lower().endswith(".docx"):
+                ok, warning = await asyncio.to_thread(
+                    update_google_doc_efforts, primary_drive_id, outcome.doc_slots
+                )
+                if ok:
+                    outcome.estimate.view_url = (
+                        f"https://docs.google.com/document/d/{primary_drive_id}/edit"
+                    )
+                elif warning:
+                    outcome.estimate.notes.append(warning)
     channel_source = (
         "google_chat_doc"
         if outcome.workbook is not None and outcome.filename.lower().endswith(".docx")
