@@ -52,8 +52,6 @@ class Settings(BaseSettings):
     sheet_calibration_path: str = "calibration/examples.json"
     # Protects /estimate and /estimate/upload. Empty disables those endpoints.
     api_key: str = ""
-    # Interactive API docs (/docs). Keep off whenever the app is reachable publicly.
-    enable_api_docs: bool = False
     # Durable Chat job queue.
     job_workers: int = 2
     job_lease_seconds: int = 120
@@ -91,8 +89,6 @@ class Settings(BaseSettings):
             raise ValueError("Daily estimate limits must be zero (no limit) or positive")
         if self.api_key and len(self.api_key) < 32:
             raise ValueError("API_KEY must be at least 32 characters")
-        if self.app_env == "production" and self.enable_api_docs:
-            raise ValueError("ENABLE_API_DOCS cannot be enabled in production")
         fields = (self.db_host, self.db_name, self.db_user, self.db_password)
         if self.database_url and any(fields):
             raise ValueError("Configure DATABASE_URL or DB_* values, not both")

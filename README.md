@@ -101,7 +101,7 @@ curl -X POST "http://127.0.0.1:8001/estimate/upload?recalculate=true" \
 - **Durable Jobs & Idempotency:** Chat events are persisted in PostgreSQL before returning `200 OK`; worker leases recover interrupted jobs without duplicate AI calls or duplicate cards.
 - **Cost & Rate Limits:** Per-workbook `AICostBudget` reservation, 1-hour in-memory caching, and daily per-user/global limits (`usage_counters`).
 - **Shareable Download Links:** 256-bit random tokens (`downloads.py`) open the completed file directly from the Chat card without signing in and can be shared. Only SHA-256 hashes are stored, tokens are redacted from logs, and expired files are purged hourly after `DOWNLOAD_LINK_EXPIRY_DAYS` (default `7`) while estimation history is preserved.
-- **Hardened Surface:** `/chat` verifies Google's bearer token and allowlists; `/estimate` and `/estimate/upload` return `404` unless `API_KEY` is configured; `/docs` is disabled in production; Office files are checked for zip bombs.
+- **Hardened Surface:** `/chat` verifies Google's bearer token and allowlists; `/estimate` and `/estimate/upload` return `404` unless `API_KEY` is configured; Office files are checked for zip bombs.
 
 ---
 

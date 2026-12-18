@@ -100,13 +100,12 @@ def test_production_google_chat_requires_an_access_allowlist():
         google_chat_project_number="123456",
         allowed_workspace_domains="example.com",
     )
-    assert configured.enable_api_docs is False
+    assert configured.app_env == "production"
 
 
 @pytest.mark.parametrize(
     ("values", "message"),
     [
-        ({"app_env": "production", "enable_api_docs": True}, "ENABLE_API_DOCS"),
         ({"api_key": "short"}, "API_KEY"),
         ({"job_workers": 0}, "JOB_WORKERS"),
         ({"daily_user_estimate_limit": -1}, "Daily estimate limits"),

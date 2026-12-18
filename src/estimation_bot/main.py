@@ -112,9 +112,9 @@ app = FastAPI(
     title="Ira",
     version="2.0.0",
     lifespan=lifespan,
-    docs_url="/docs" if settings.enable_api_docs else None,
+    docs_url="/docs",
     redoc_url=None,
-    openapi_url="/openapi.json" if settings.enable_api_docs else None,
+    openapi_url="/openapi.json",
 )
 
 

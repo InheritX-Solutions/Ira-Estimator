@@ -45,9 +45,10 @@ def test_api_is_disabled_without_a_key(api, monkeypatch):
     assert response.status_code == 404
 
 
-def test_docs_and_schema_are_not_public():
-    for path in ("/docs", "/openapi.json", "/redoc"):
-        assert _call("GET", path, key=None).status_code == 404
+def test_docs_and_schema_are_enabled():
+    for path in ("/docs", "/openapi.json"):
+        assert _call("GET", path, key=None).status_code == 200
+    assert _call("GET", "/redoc", key=None).status_code == 404
 
 
 def test_health_reveals_nothing_about_configuration():
