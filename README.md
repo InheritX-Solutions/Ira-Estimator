@@ -123,6 +123,22 @@ for f in migrations/00*.sql; do psql -v ON_ERROR_STOP=1 -d estimator -f "$f"; do
 .venv/bin/python run.py
 ```
 
+### Docker Deployment
+
+`docker-compose.yml` runs PostgreSQL (`db`) and Ira (`ira`) with `restart: unless-stopped`, overriding `DB_HOST=db` so the **same `.env`** using `DB_*` works both locally and in Docker:
+
+```bash
+# 1. Ensure .env uses DB_HOST=127.0.0.1, DB_PORT=5432, DB_NAME, DB_USER, DB_PASSWORD (not DATABASE_URL)
+# 2. Copy credentials/ (chmod 600) and calibration/examples.json onto the server
+# 3. Build and start (migrations 001-007 run automatically on a fresh DB volume)
+APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d --build
+```
+
+For **future migrations** (`008+`) on an existing database volume:
+```bash
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < migrations/008_example.sql
+```
+
 - **Google Chat & Drive:** Configure `GOOGLE_CHAT_AUDIENCE` or `GOOGLE_CHAT_PROJECT_NUMBER` and `GOOGLE_APPLICATION_CREDENTIALS` (file mode `600`). The bot uses `chat.bot` for Chat and `drive.readonly` (`supportsAllDrives=True`) for Google Docs/Sheets links, which must be shared with the service account `client_email`.
 - **Public URL:** Set `PUBLIC_BASE_URL` to your HTTPS address (ngrok for local development, or your permanent server URL in production) to enable download links.
 
